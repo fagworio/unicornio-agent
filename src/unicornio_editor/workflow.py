@@ -522,15 +522,17 @@ def _v1_bound_partial_rows(
     root: Path, post: dict[str, Any], manifest: dict[str, Any], progress: dict[str, Any], config: Config,
 ) -> list[dict[str, Any]]:
     """Recover legacy inline proof that an original-cover journal did not carry."""
+    original_featured = post.get("featured_media")
     if (
         not config.v1_original_cover_only or config.media_source_policy != "credit_only"
         or read_state(post).get("state") != STATE_PARTIAL
+        or type(original_featured) is not int or original_featured <= 0
         or manifest.get("state") != "partial" or manifest.get("kind") != "media"
         or not isinstance(manifest.get("resume_binding"), dict)
         or not isinstance(manifest.get("accepted_media"), list)
         or not any(
             isinstance(row, dict) and row.get("featured")
-            and row.get("original_featured_id") == post.get("featured_media")
+            and row.get("original_featured_id") == original_featured
             for row in progress["rows"]
         )
     ):

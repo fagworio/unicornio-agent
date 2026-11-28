@@ -2164,7 +2164,9 @@ def _v1_mixed_rework_resume(
             original_path = case.root / "legacy-retry-original.webp"
             with Image.open(io.BytesIO(_artwork(13))) as image:
                 image.resize((800, 450)).save(original_path, "WEBP")
-            original = original_upload(str(original_path), filename=original_path.name, title="Original import")
+            original = original_upload(
+                str(original_path), filename=original_path.name, title="Original import", alt_text="Capa original",
+            )
             case.client.update_post(first_id, {
                 "featured_media": original["id"], "meta": {**due, "_hermes_state": "partial"},
             })
@@ -2172,13 +2174,13 @@ def _v1_mixed_rework_resume(
             draft = workflow.load_draft(case.root, first_id)
             # Reproduce the two independently persisted records without editing
             # the approved attachments or stubbing WordPress readback.
-            legacy = [row for row in saved["rows"] if not row["featured"]]
-            cover = next(row for row in saved["rows"] if row["featured"])
+            legacy = [row for row in saved_rows if not row["featured"]]
+            cover = next(row for row in saved_rows if row["featured"])
             workflow._save_partial_manifest(case.root, first_id, {
                 "state": "partial", "kind": "media", "required": required,
                 "completed": retained_inline, "missing": deficit, "accepted_media": legacy,
                 "baseline_inline_urls": [], "resume_binding": workflow._v1_partial_binding(wp_first, draft),
-                "v1_media_progress": {**saved, "rows": [
+                "v1_media_progress": {**saved_manifest["v1_media_progress"], "rows": [
                     {**cover, "original_featured_id": original["id"]},
                 ]},
             })
@@ -2238,12 +2240,13 @@ def _v1_mixed_rework_resume(
         if cover_shadow:
             assert case.client.get_media(original["id"])["media_details"]["width"] == 800
         assert final["status"] == "pending" and final["meta"]["_hermes_state"] == "ready"
-        if stale_partial_quota:
+        if cover_shadow or stale_partial_quota:
             from unicornio_editor.manifest import manifest_matches, parse_manifest
 
             meta = final["meta"]
             assert manifest_matches(final, parse_manifest(meta["_hermes_ready_manifest"]),
                                     meta["_hermes_ready_hash"], policy_version=config.policy_version)
+            assert all(row["media_url"] in urls for row in saved_rows if not row.get("featured")), urls
         assert not receipt_path.exists()
         calls_before = len(source.operations)
         replay = batch("mixed-resume", (first_id, revised))[0]
