@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -145,6 +146,110 @@ def test_transient_attachment_read_is_not_counted_as_missing(case, monkeypatch):
     with pytest.raises(wf.V1PartialResumeError, match="retained_media_read_unavailable"):
         wf.verified_v1_media_progress(client, config, root, post)
     assert len(json.loads((root / "backups/42/editorial.partial.json").read_text())["v1_media_progress"]["rows"]) == 1
+
+
+@pytest.fixture
+def partial_cover_case(case):
+    client, config, root, post, editorial, staged, _ = case
+    config = replace(config, v1_original_cover_only=True, media_source_policy="credit_only")
+    post["meta"]["_hermes_state"] = "partial"
+    post["featured_media"] = 7
+    editorial["cleaned_html"] = "".join(f"<p>{'videogame ' * 30}</p>" for _ in range(22))
+    progress = wf._V1MediaProgress(client, config, root, post, editorial, None)
+    rows = [
+        {**staged(media_id, progress), "paragraph_index": slot}
+        for media_id, slot in zip((101, 102, 103), (1, 7, 13), strict=True)
+    ]
+    context = {**editorial, "title": wf._post_title(post)}
+    for row in rows:
+        row["vision_evidence"] = {
+            "image_role": "inline", "policy_version": wf.VISION_POLICY_VERSION,
+            "status": "MATCH", "verdict": "accept", "confidence": 0.9,
+            "image_sha256": row["sha256"], "subject": wf.featured_vision_subject(context),
+            "context_key": wf.v1_vision_context_key(context, 42),
+            "model_identity": wf.vision_model_identity(config.vision_base_url, config.vision_model),
+        }
+    cover = {**staged(104, progress), "featured": True, "original_featured_id": 7, "width": 1280, "height": 720}
+    client.assets[104]["media_details"] = {"width": 1280, "height": 720}
+    progress.record["rows"] = [cover]
+    wf._save_draft(root, 42, editorial)
+    manifest = {
+        "state": "partial", "kind": "media", "required": 4, "completed": 3, "missing": 1,
+        "accepted_media": rows, "baseline_inline_urls": [],
+        "resume_binding": wf._v1_partial_binding(post, editorial),
+        "v1_media_progress": progress.record,
+    }
+    wf._save_partial_manifest(root, 42, manifest)
+    return client, config, root, post, editorial, manifest, case[-1]
+
+
+@pytest.mark.parametrize("reflow", [False, True])
+def test_partial_original_cover_journal_does_not_shadow_verified_inline_checkpoint(partial_cover_case, reflow):
+    client, config, root, post, editorial, _, _ = partial_cover_case
+    path = root / "backups/42/editorial.partial.json"
+    before = path.read_bytes()
+    snapshot = wf.verified_v1_media_progress(client, config, root, post)
+    batch_id = "partial-cover-shadow"
+    directory = root / "work/batches" / batch_id
+    directory.mkdir(parents=True)
+    (directory / "post-42.json").write_text(json.dumps({
+        "post_id": 42, "title": wf._post_title(post), "cleaned_html": editorial["cleaned_html"],
+        "featured": {"action": "preserve"}, "v1_media_progress": snapshot,
+    }))
+    if reflow:
+        editorial = {**editorial, "cleaned_html": "<p>O jogo ganhou uma breve abertura.</p>" + editorial["cleaned_html"]}
+    request = build_media_resolve_batch_input({
+        "batch_id": batch_id,
+        "results": [{"post_id": 42, "status": "ok", "editorial": editorial}],
+    }, root)["posts"][0]
+    assert request["inline_deficit"] == 1
+    assert set(request["existing_media_ids"]) == {101, 102, 103, 104}
+    assert not request["featured_required"] and path.read_bytes() == before
+
+
+@pytest.mark.parametrize("reason", ["missing", "changed_bytes", "stale_vision", "wrong_digest"])
+def test_cover_bridge_only_drops_the_invalid_asset(partial_cover_case, reason):
+    client, config, root, post, _, manifest, binaries = partial_cover_case
+    if reason == "missing":
+        del client.assets[102]
+    elif reason == "changed_bytes":
+        binaries["https://wp.test/102.webp"] = b"attachment replaced under the same URL"
+    else:
+        row = manifest["accepted_media"][1]
+        if reason == "stale_vision":
+            row["vision_evidence"]["policy_version"] = "stale"
+        else:
+            row["sha256"] = "0" * 64
+        wf._save_partial_manifest(root, 42, manifest)
+    snapshot = wf.verified_v1_media_progress(client, config, root, post)
+    assert {row["media_id"] for row in snapshot["rows"]} == {101, 103, 104}
+
+
+def test_cover_bridge_defers_on_transient_attachment_failure(partial_cover_case, monkeypatch):
+    client, config, root, post, *_ = partial_cover_case
+    read_media = client.get_media
+    path = root / "backups/42/editorial.partial.json"
+    before = path.read_bytes()
+
+    def unavailable(media_id):
+        if media_id == 102:
+            raise WordPressError("transient error", status_code=503)
+        return read_media(media_id)
+
+    monkeypatch.setattr(client, "get_media", unavailable)
+    with pytest.raises(wf.V1PartialResumeError, match="retained_media_read_unavailable"):
+        wf.verified_v1_media_progress(client, config, root, post, reconcile_uploads=True)
+    assert path.read_bytes() == before
+
+
+def test_cover_bridge_does_not_reuse_across_source_or_subject_change(partial_cover_case):
+    client, config, root, post, editorial, *_ = partial_cover_case
+    snapshot = wf.verified_v1_media_progress(client, config, root, post)
+    revised = {**editorial, "game_name": "Different game"}
+    rows, _ = wf.place_v1_retained_media(snapshot, revised, title=wf._post_title(post), categories=())
+    assert not rows
+    post["content"]["raw"] += "<p>Alteração real na fonte.</p>"
+    assert wf.verified_v1_media_progress(client, config, root, post) is None
 
 
 def test_cleaner_preserves_named_media_receipt(case):

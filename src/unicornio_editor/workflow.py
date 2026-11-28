@@ -518,6 +518,59 @@ def _verified_v1_progress_asset(
     return True
 
 
+def _v1_bound_partial_rows(
+    root: Path, post: dict[str, Any], manifest: dict[str, Any], progress: dict[str, Any], config: Config,
+) -> list[dict[str, Any]]:
+    """Recover legacy inline proof that an original-cover journal did not carry."""
+    if (
+        not config.v1_original_cover_only or config.media_source_policy != "credit_only"
+        or read_state(post).get("state") != STATE_PARTIAL
+        or manifest.get("state") != "partial" or manifest.get("kind") != "media"
+        or not isinstance(manifest.get("resume_binding"), dict)
+        or not isinstance(manifest.get("accepted_media"), list)
+        or not any(
+            isinstance(row, dict) and row.get("featured")
+            and row.get("original_featured_id") == post.get("featured_media")
+            for row in progress["rows"]
+        )
+    ):
+        return []
+    recorded_ids = {row.get("media_id") for row in progress["rows"]
+                    if isinstance(row, dict) and type(row.get("media_id")) is int}
+    candidates = [row for row in _partial_media_records(manifest)
+                  if type(row.get("media_id")) is int and row["media_id"] not in recorded_ids]
+    if not candidates:
+        return []
+    post_id = int(post["id"])
+    try:
+        draft = load_draft(root, post_id)
+    except WorkflowError:
+        return []  # no independently verifiable link to the legacy artwork
+    body = draft.get("cleaned_html")
+    if (
+        not isinstance(body, str) or not body.strip()
+        or manifest["resume_binding"] != _v1_partial_binding(post, draft)
+        or list(_v1_media_subject(draft)) != progress["subject"]
+        or _v1_is_listicle(post, draft, body)
+        or len(split_game_names(draft.get("game_name"))) > 1
+    ):
+        return []
+    context = {**draft, "title": _post_title(post) or draft.get("title")}
+    expected = {
+        "image_role": "inline", "policy_version": VISION_POLICY_VERSION, "status": "MATCH", "verdict": "accept",
+        "model_identity": vision_model_identity(config.vision_base_url, config.vision_model),
+        "context_key": v1_vision_context_key(context, post_id), "subject": featured_vision_subject(context),
+    }
+    return [
+        row for row in candidates
+        if isinstance(evidence := row.get("vision_evidence"), dict)
+        and all(evidence.get(key) == value for key, value in expected.items())
+        and evidence.get("image_sha256") == row.get("sha256")
+        and type(evidence.get("confidence")) in {int, float}
+        and V1_MATCH_THRESHOLD <= evidence["confidence"] <= 1
+    ]
+
+
 def verified_v1_media_progress(
     client: Any, config: Config, root: Path, post: dict[str, Any], *, reconcile_uploads: bool = False,
 ) -> dict[str, Any] | None:
@@ -571,7 +624,8 @@ def verified_v1_media_progress(
             persist=reconcile_uploads and not config.dry_run,
         )
     accepted: list[dict[str, Any]] = []
-    for row in saved["rows"]:
+    recovered = _v1_bound_partial_rows(root, post, manifest, saved, config)
+    for row in [*saved["rows"], *recovered]:
         if not _v1_progress_record_valid(row):
             continue
         if config.v1_original_cover_only and row.get("featured") and (

@@ -2009,7 +2009,17 @@ def test_v1_mixed_rework_retains_two_attachments_and_sibling_reaches_ready(wordp
     )
 
 
-def _v1_mixed_rework_resume(case, monkeypatch, *, fixture_prefix, required, retained_inline, paragraphs, observation):
+def test_v1_partial_cover_receipt_keeps_verified_legacy_inline(wordpress_e2e_case, monkeypatch):
+    scenario = "v1_partial_cover_receipt_keeps_verified_legacy_inline"
+    _v1_mixed_rework_resume(
+        wordpress_e2e_case, monkeypatch, fixture_prefix=scenario,
+        required=4, retained_inline=3, paragraphs=24, observation=scenario, cover_shadow=True,
+    )
+
+
+def _v1_mixed_rework_resume(
+    case, monkeypatch, *, fixture_prefix, required, retained_inline, paragraphs, observation, cover_shadow=False,
+):
     """Real WP writes and readback; local deterministic image and video evidence."""
     from dataclasses import replace
 
@@ -2125,7 +2135,32 @@ def _v1_mixed_rework_resume(case, monkeypatch, *, fixture_prefix, required, reta
         }}
 
         monkeypatch.setattr(workflow, "run_pre_publish_checklist", original_check)
-        case.client.update_post(first_id, {"meta": {"_hermes_next_retry_at": "2000-01-01T00:00:00+00:00"}})
+        due = {"_hermes_next_retry_at": "2000-01-01T00:00:00+00:00"}
+        if cover_shadow:
+            original_path = case.root / "legacy-retry-original.webp"
+            with Image.open(io.BytesIO(_artwork(13))) as image:
+                image.resize((800, 450)).save(original_path, "WEBP")
+            original = original_upload(str(original_path), filename=original_path.name, title="Original import")
+            case.client.update_post(first_id, {
+                "featured_media": original["id"], "meta": {**due, "_hermes_state": "partial"},
+            })
+            wp_first = case.client.get_post(first_id)
+            draft = workflow.load_draft(case.root, first_id)
+            # Reproduce the two independently persisted records without editing
+            # the approved attachments or stubbing WordPress readback.
+            legacy = [row for row in saved["rows"] if not row["featured"]]
+            cover = next(row for row in saved["rows"] if row["featured"])
+            workflow._save_partial_manifest(case.root, first_id, {
+                "state": "partial", "kind": "media", "required": required,
+                "completed": retained_inline, "missing": deficit, "accepted_media": legacy,
+                "baseline_inline_urls": [], "resume_binding": workflow._v1_partial_binding(wp_first, draft),
+                "v1_media_progress": {**saved, "rows": [
+                    {**cover, "original_featured_id": original["id"]},
+                ]},
+            })
+            config = replace(config, v1_original_cover_only=True)
+        else:
+            case.client.update_post(first_id, {"meta": due})
         revised = {**first, "cleaned_html": "<p>Uma rota revisada pelo reino de Pharloom.</p>" + first["cleaned_html"]}
         prepared = prepare_batch(case.client, config, case.root, [first_id], batch_id="mixed-resume")
         assert prepared["prepared"] == 1, prepared
@@ -2169,6 +2204,8 @@ def _v1_mixed_rework_resume(case, monkeypatch, *, fixture_prefix, required, reta
         urls = [row["src"] for row in iter_content_images(final["content"]["raw"])]
         assert len(urls) == len(set(urls)) == required
         assert final["featured_media"] == cover["media_id"]
+        if cover_shadow:
+            assert case.client.get_media(original["id"])["media_details"]["width"] == 800
         assert final["status"] == "pending" and final["meta"]["_hermes_state"] == "ready"
         assert not receipt_path.exists()
         calls_before = len(source.operations)
