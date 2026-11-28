@@ -16,10 +16,9 @@ from pathlib import Path
 from typing import Any, Iterable
 
 from . import session_budget
-from .checklist import required_image_count
+from .checklist import v1_image_quota
 from .eligibility import resolve_post_eligibility
 from .retry_policy import record_v1_prepared, v1_deferral, v1_lane
-from .content_quality import word_count
 from .html_cleaner import remove_empty_paragraphs
 from .language import detect_language, localization_required
 from .media.relevance import extract_entities
@@ -355,15 +354,12 @@ def build_media_resolve_batch_input(
             for value in (context.get("entities") or [])
             if str(value).strip()
         }
-        words = word_count(cleaned_html)
         images = (
             _reconcile_partial_media(cleaned_html, title, entities, retained)[0]
             if retained else _images_summary(cleaned_html, title, entities)
         )
         inline_deficit = max(0, int(images["required"]) - int(images["valid"]))
-        required_inline_images = required_image_count(
-            words, title=title, content=cleaned_html
-        )
+        required_inline_images = images["required"]
         featured = context.get("featured")
         featured_action = str(
             featured.get("action") if isinstance(featured, dict) else "provide"
@@ -1293,7 +1289,7 @@ def _context_for_post(
     if resume is not None:
         cleaned_html = resume["body"]
     entities = extract_entities(title=title, content_html=cleaned_html)
-    words = word_count(cleaned_html)
+    words, _ = v1_image_quota(cleaned_html, title=title)
     images = (
         _reconcile_partial_media(cleaned_html, title, entities, resume["accepted"])[0]
         if resume is not None else _images_summary(cleaned_html, title, entities)
@@ -1352,9 +1348,7 @@ def _context_for_post(
             "stage": "media-resolve-batch",
             "runs_after": "editorial-generate-batch",
             "media_source_policy": media_policy,
-            "required_inline_images": required_image_count(
-                words, title=title, content=cleaned_html
-            ),
+            "required_inline_images": images["required"],
             "featured_required": featured["action"] not in {"recheck", "preserve", "manual"},
             "source_page_required_for_new_media": media_policy != "credit_only",
             "credit_required": True,

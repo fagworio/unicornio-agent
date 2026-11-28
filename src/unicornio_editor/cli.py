@@ -30,7 +30,7 @@ from .batch import (
     prepare_batch,
     resolve_batch_editorial_defaults,
 )
-from .checklist import required_image_count, required_image_count_for_content, run_pre_publish_checklist
+from .checklist import run_pre_publish_checklist, v1_image_quota
 from .config import ConfigError, _carregar_env_do_projeto, load_config
 from .editorial_schema import validate_editorial
 from .editorial_provider import EditorialProviderError
@@ -4778,6 +4778,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             editorial = attach_trailer_audit(
                 editorial, trailer, search_status=trailer_status, root=args.root
             )
+            is_v2 = resolve_post_eligibility(post, args.root).is_v2
             result = run_pre_publish_checklist(
                 post=post,
                 editorial=editorial,
@@ -4786,10 +4787,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 config=config,
                 client=client,
                 v1_visual_featured=True,
-                technical_cover_only=(
-                    config.v1_original_cover_only
-                    and not resolve_post_eligibility(post, args.root).is_v2
-                ),
+                technical_cover_only=config.v1_original_cover_only and not is_v2,
+                v1_media_quota=not is_v2,
             )
             result["trailer"] = trailer
             result["trailer_search_status"] = trailer_status
@@ -6244,7 +6243,7 @@ def _compact_media_validate(
     plano = editorial.get("media_plan") or []
     html = str(editorial.get("cleaned_html") or "")
     titulo = post_title or str((editorial.get("seo") or {}).get("title") or "")
-    required = required_image_count_for_content(html, title=titulo)
+    _, required = v1_image_quota(html, title=titulo)
     rejeitados_idx = {
         int(row.get("index"))
         for row in (result.get("rejected") or [])

@@ -2017,8 +2017,17 @@ def test_v1_partial_cover_receipt_keeps_verified_legacy_inline(wordpress_e2e_cas
     )
 
 
+def test_v1_stale_partial_quota_recomputes_two_of_four_and_reaches_ready(wordpress_e2e_case, monkeypatch):
+    _v1_mixed_rework_resume(
+        wordpress_e2e_case, monkeypatch, fixture_prefix="v1_stale_partial_quota",
+        required=4, retained_inline=2, paragraphs=24, observation="v1_stale_partial_quota",
+        stale_partial_quota=True,
+    )
+
+
 def _v1_mixed_rework_resume(
-    case, monkeypatch, *, fixture_prefix, required, retained_inline, paragraphs, observation, cover_shadow=False,
+    case, monkeypatch, *, fixture_prefix, required, retained_inline, paragraphs, observation,
+    cover_shadow=False, stale_partial_quota=False,
 ):
     """Real WP writes and readback; local deterministic image and video evidence."""
     from dataclasses import replace
@@ -2108,7 +2117,8 @@ def _v1_mixed_rework_resume(
                 return {**checklist, "items": items}
             return checklist
 
-        monkeypatch.setattr(workflow, "run_pre_publish_checklist", first_pass_with_trailer_hold)
+        if not stale_partial_quota:
+            monkeypatch.setattr(workflow, "run_pre_publish_checklist", first_pass_with_trailer_hold)
         first_result, sibling_result = batch(
             "mixed-first",
             (first_id, {**first, "media_plan": plan_normal_media_insertions(
@@ -2118,20 +2128,34 @@ def _v1_mixed_rework_resume(
                 sibling["cleaned_html"], [plan(17), plan(18)]
             ) + [plan(19, True)]}),
         )
-        assert first_result["status"] == "needs_rework", first_result
+        assert first_result["status"] == ("partial" if stale_partial_quota else "needs_rework"), first_result
         assert sibling_result["status"] == "ready", sibling_result
         wp_first = case.client.get_post(first_id)
-        assert wp_first["meta"]["_hermes_state"] == "blocked"
+        assert wp_first["meta"]["_hermes_state"] == ("partial" if stale_partial_quota else "blocked")
         assert not list(iter_content_images(wp_first["content"]["raw"]))
         receipt_path = case.root / "backups" / str(first_id) / "editorial.partial.json"
-        saved = json.loads(receipt_path.read_text())["v1_media_progress"]
-        assert len([row for row in saved["rows"] if not row["featured"]]) == retained_inline
-        assert len([row for row in saved["rows"] if row["featured"]]) == 1
-        retained = {row["media_id"]: row["sha256"] for row in saved["rows"]}
+        saved_manifest = json.loads(receipt_path.read_text())
+        if stale_partial_quota:
+            assert (saved_manifest["required"], saved_manifest["completed"], saved_manifest["missing"]) == (4, 2, 2)
+            assert len(saved_manifest["accepted_media"]) == 2
+            assert saved_manifest["featured"]["status"] == "valid"
+            # Simulate a historical incomplete attempt incorrectly recorded as
+            # 2/2; references and exact source/draft binding remain untouched.
+            saved_manifest.update(required=2, completed=2, missing=0)
+            receipt_path.write_text(json.dumps(saved_manifest))
+            case.client.update_post(first_id, {"meta": {
+                "_hermes_media_required": "2", "_hermes_media_completed": "2", "_hermes_media_missing": "0",
+            }})
+            saved_rows = saved_manifest["accepted_media"]
+        else:
+            saved_rows = saved_manifest["v1_media_progress"]["rows"]
+            assert len([row for row in saved_rows if not row["featured"]]) == retained_inline
+            assert len([row for row in saved_rows if row["featured"]]) == 1
+        retained = {row["media_id"]: row["sha256"] for row in saved_rows}
         prior_calls = {digest: source.vision_pixel_hashes.count(digest) for digest in retained.values()}
         uploads_before = len(uploads)
         old_downloads = {url: source_downloads.count(url) for url in {
-            row["direct_image_url"] for row in saved["rows"]
+            row["direct_image_url"] for row in saved_rows
         }}
 
         monkeypatch.setattr(workflow, "run_pre_publish_checklist", original_check)
@@ -2161,7 +2185,9 @@ def _v1_mixed_rework_resume(
             config = replace(config, v1_original_cover_only=True)
         else:
             case.client.update_post(first_id, {"meta": due})
-        revised = {**first, "cleaned_html": "<p>Uma rota revisada pelo reino de Pharloom.</p>" + first["cleaned_html"]}
+        revised = dict(first) if stale_partial_quota else {
+            **first, "cleaned_html": "<p>Uma rota revisada pelo reino de Pharloom.</p>" + first["cleaned_html"],
+        }
         prepared = prepare_batch(case.client, config, case.root, [first_id], batch_id="mixed-resume")
         assert prepared["prepared"] == 1, prepared
         request = build_media_resolve_batch_input({
@@ -2172,9 +2198,14 @@ def _v1_mixed_rework_resume(
         assert not request["featured_required"]
         assert set(request["existing_media_ids"]) == set(retained)
 
-        progress = workflow.verified_v1_media_progress(case.client, config, case.root, case.client.get_post(first_id))
-        kept, cover = workflow.place_v1_retained_media(progress, revised, title=first["seo"]["title"], categories=())
-        assert cover["media_id"] in retained
+        assert request["required_inline_images"] == required
+        if stale_partial_quota:
+            cover = saved_manifest["featured"]
+            assert json.loads(receipt_path.read_text())["required"] == 2  # prepare does not rewrite the checkpoint
+        else:
+            progress = workflow.verified_v1_media_progress(case.client, config, case.root, case.client.get_post(first_id))
+            _, cover = workflow.place_v1_retained_media(progress, revised, title=first["seo"]["title"], categories=())
+            assert cover["media_id"] in retained
         manifests = case.root / "work" / "batches" / "mixed-resume"
         manifest_path = manifests / "media.manifest.json"
         manifest_path.write_text(json.dumps({
@@ -2207,6 +2238,12 @@ def _v1_mixed_rework_resume(
         if cover_shadow:
             assert case.client.get_media(original["id"])["media_details"]["width"] == 800
         assert final["status"] == "pending" and final["meta"]["_hermes_state"] == "ready"
+        if stale_partial_quota:
+            from unicornio_editor.manifest import manifest_matches, parse_manifest
+
+            meta = final["meta"]
+            assert manifest_matches(final, parse_manifest(meta["_hermes_ready_manifest"]),
+                                    meta["_hermes_ready_hash"], policy_version=config.policy_version)
         assert not receipt_path.exists()
         calls_before = len(source.operations)
         replay = batch("mixed-resume", (first_id, revised))[0]
@@ -2215,6 +2252,7 @@ def _v1_mixed_rework_resume(
         case.observations.append({
             "scenario": observation, "post_id": first_id, "sibling_id": sibling_id,
             "retained": retained, "first": first_result["status"], "sibling": sibling_result["status"],
+            **({"saved_legacy_quota": 2, "derived_quota": request["required_inline_images"]} if stale_partial_quota else {}),
             "needed": request["needed"], "uploads_in_retry": deficit, "inline_final": required, "ready": True, "replay": replay["status"],
         })
 

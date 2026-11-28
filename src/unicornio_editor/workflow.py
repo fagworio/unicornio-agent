@@ -21,7 +21,7 @@ from urllib.parse import urlparse
 
 from .backup import SnapshotStore, atomic_write_text
 from .builder import BuilderError, append_canonical_footer
-from .checklist import _canonical_image_url, _required_image_count, run_pre_publish_checklist
+from .checklist import _canonical_image_url, run_pre_publish_checklist, v1_image_quota
 from .config import Config
 from .editorial_schema import validate_editorial
 from .html_cleaner import _repair_orphan_media, clean_html, remove_empty_paragraphs
@@ -1626,6 +1626,7 @@ def _apply_editorial_unlocked(
         media_context=checklist_media_context,
         v1_visual_featured=True,
         technical_cover_only=technical_cover_only,
+        v1_media_quota=True,
     )
     # GATE COMPLETO (politica verificar -> corrigir -> publicar): qualquer
     # item do checklist com falha impede READY — o apply NUNCA grava um post
@@ -2470,10 +2471,7 @@ def _images_summary(content: str, title: str, entities: set[str] | None = None) 
     READY; ``irrelevant``/``non_webp`` são os problemas técnicos que o
     código resolve (non_webp relevante é normalizado automaticamente).
     """
-    from .content_quality import word_count
-
-    words = word_count(content)
-    required = _required_image_count(words, title=title or "", content=content)
+    _, required = v1_image_quota(content, title=title or "")
     images = iter_content_images(content)
     relevant = [
         item
@@ -6479,6 +6477,7 @@ def _publish_post_unlocked(
         client=client,
         media_context=checklist_media_context,
         technical_cover_only=config.v1_original_cover_only and v2_state is None,
+        v1_media_quota=v2_state is None,
     )
     if checklist["failed"]:
         retryable_errors = [

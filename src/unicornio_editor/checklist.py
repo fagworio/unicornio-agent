@@ -116,6 +116,43 @@ def required_image_count_for_content(content: str, *, title: str = "") -> int:
     return required_image_count(word_count(body), title=title, content=body)
 
 
+def v1_image_quota(content: str, *, title: str = "") -> tuple[int, int]:
+    """Return (editorial words, required inline images) before or after composing V1.
+
+    Count current article copy, not the canonical footer or media presentation
+    added by the builder. Use raw WordPress HTML on readback, not a saved draft:
+    a real text edit must still move a post across a quota boundary. Do not use
+    this projection for relevance, image positions, attachment identity or hashes.
+    """
+    from .builder import strip_canonical_footer
+
+    structure = strip_canonical_footer(str(content or ""))
+    body = re.sub(
+        r"<(figcaption|iframe)\b[^>]*>.*?</\1\s*>",
+        " ",
+        structure,
+        flags=re.IGNORECASE | re.DOTALL,
+    )
+    body = re.sub(
+        r"\[caption(?:\s+[^\[\]]*)?\](.*?)\[/caption\s*\]",
+        lambda match: " " if re.search(r"<img\b", match[1], re.IGNORECASE) else match[0],
+        body,
+        flags=re.IGNORECASE | re.DOTALL,
+    )
+
+    def without_credit(match: re.Match[str]) -> str:
+        attr = re.search(r"""(?:^|\s)class\s*=\s*(['"])(.*?)\1""",
+                         match[1], re.IGNORECASE | re.DOTALL)
+        if attr and {"image-credit", "wp-caption-text"} & set(attr[2].casefold().split()):
+            return " "
+        return match[0]
+
+    body = re.sub(r"<p\b([^>]*)>.*?</p\s*>", without_credit, body,
+                  flags=re.IGNORECASE | re.DOTALL)
+    words = word_count(body)
+    return words, _required_image_count(words, title=title, content=structure)
+
+
 def _required_image_count(words: int, *, title: str, content: str) -> int:
     """Minimum body images for the post.
 
@@ -142,6 +179,7 @@ def run_pre_publish_checklist(
     media_context: Mapping[str, Any] | None = None,
     v1_visual_featured: bool = False,
     technical_cover_only: bool = False,
+    v1_media_quota: bool = False,
 ) -> dict[str, Any]:
     """Run every policy rule in sequence and report the result per item."""
     if not isinstance(post, Mapping):
@@ -281,7 +319,6 @@ def run_pre_publish_checklist(
         # The 2/4/6 band is based on source editorial copy, not media captions
         # or composed template blocks that are absent from that source.
         quota_content = canonical_editorial_body
-    words = word_count(quota_content)
     raw_title = post.get("title")
     if isinstance(raw_title, Mapping):
         title_str = str(raw_title.get("raw") or raw_title.get("rendered") or "")
@@ -290,8 +327,12 @@ def run_pre_publish_checklist(
     # V2 publisher supplies the original editorial body (without composed
     # CTA/source boilerplate) so current policy, not stale serialized
     # `required`, determines the quota. Preserve the legacy contract elsewhere.
-    required = _required_image_count(words, title=title_str, content=quota_content)
-    if visual_identity_policy < 4 and isinstance(media_context, Mapping):
+    if v1_media_quota:
+        words, required = v1_image_quota(content, title=title_str)
+    else:
+        words = word_count(quota_content)
+        required = _required_image_count(words, title=title_str, content=quota_content)
+    if not v1_media_quota and visual_identity_policy < 4 and isinstance(media_context, Mapping):
         inline_context = media_context.get("inline")
         raw_required = inline_context.get("required") if isinstance(inline_context, Mapping) else None
         if isinstance(raw_required, int) and not isinstance(raw_required, bool) and raw_required >= 0:

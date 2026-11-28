@@ -43,6 +43,10 @@ Os testes usam WordPressClient e WordPressWriterV2 reais sobre REST autenticada.
 24. Capa JPEG original e genérica no V1: conversão para WebP 1280×720 sem Vision da capa, duas imagens internas mantidas, manifesto e READY confirmados por REST e reaplicar sem outro upload.
 25. PARTIAL V1 com três imagens internas vinculadas no manifesto e um registro independente apenas para a capa original normalizada: mantém os três IDs no novo layout, busca apenas a quarta imagem, confirma READY por REST e reaplica sem novo upload ou Vision das imagens retidas.
 
+26. Checkpoint PARTIAL que registrava 2/2: recalcula o requisito editorial de
+    quatro, preserva dois anexos, busca e envia somente dois novos e confirma
+    manifesto READY via REST; reaplicar não repete busca, Vision ou upload.
+
 O relatório registra snapshots do WordPress antes/depois, eventos REST sanitizados, resumo dos journals, linhas relevantes do Registry, SHA completo, tree SHA, versão do WordPress, PHP, WP-CLI, imagens e resultado da suíte completa. Não inclui Application Password, senha do administrador ou credenciais do banco.
 
 ## Homologação e artefato
