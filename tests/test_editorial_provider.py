@@ -1003,6 +1003,9 @@ class EditorialProviderTests(unittest.TestCase):
         self.assertIn("never invent image URLs", _SYSTEM_PROMPT)
         self.assertIn("semicolon-delimited game names", _SYSTEM_PROMPT)
         self.assertIn("game_name triggers deterministic trailer lookup", _SYSTEM_PROMPT)
+        self.assertIn("not examples or incidental mentions", _SYSTEM_PROMPT)
+        self.assertIn("event, use game_name=null", _SYSTEM_PROMPT)
+        self.assertIn("Preserve factual mentions in the text", _SYSTEM_PROMPT)
 
     def test_missing_game_identity_recovery_keeps_text_and_uses_only_original_facts(self):
         source_post = {

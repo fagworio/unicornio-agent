@@ -191,9 +191,13 @@ deterministically afterwards by the code. So: always return "media_plan": [];
 never invent image URLs, captions or provenance; never answer
 needs_retry because of missing inline images, a missing featured image or any
 image count; and return needs_trailer=false with trailer_url=null unless the
-envelope already carries a verified trailer URL. Do fill game_name when the
-subject is a game. If multiple distinct games are explicitly discussed, return
-semicolon-delimited game names rather than merging their identities; game_name triggers deterministic trailer lookup, and needs_trailer is not a search switch.
+envelope already carries a verified trailer URL. Fill game_name only for
+games that are subjects of the article, not examples or incidental mentions.
+For an event or voting guide whose subject is the event, use game_name=null
+even if it names several nominees. Preserve factual mentions in the text.
+If several games are themselves subjects (for example, a comparison or a
+list of game recommendations), return semicolon-delimited game names.
+game_name triggers deterministic trailer lookup; needs_trailer is not a search switch.
 Use needs_retry only when the text/SEO facts themselves
 cannot be handled safely. When decision=process, matched_topics MUST contain
 one or more values copied exactly from relevance_policy.allowed_topics. Do not

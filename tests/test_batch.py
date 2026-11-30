@@ -295,6 +295,36 @@ class BatchContextTests(unittest.TestCase):
             self.assertEqual(result["blocked_posts"][0]["error_code"], "multi_game_media_targets_unbound")
             self.assertFalse((batch_dir / "media.input.json").exists())
 
+    def test_event_voting_guide_uses_event_subject_with_nominees_in_copy(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            batch_id = "voting-guide"
+            batch_dir = root / "work" / "batches" / batch_id
+            batch_dir.mkdir(parents=True)
+            title = "The Game Awards 2026: como votar no Players’ Voice"
+            body = (
+                "<p>A primeira rodada da votação popular tem 30 indicados.</p>"
+                "<h2>Como votar</h2><p>Entre na sua conta para selecionar até dez jogos.</p>"
+                "<p>Hades II e Arc Raiders estão entre os indicados.</p>"
+                "<h2>Como funcionam as rodadas</h2><p>Acesse a página oficial para enviar o voto.</p>"
+            )
+            (batch_dir / "post-9.json").write_text(json.dumps({
+                "post_id": 9, "title": title, "cleaned_html": body,
+                "source_content": body, "featured": {"action": "preserve"},
+            }), encoding="utf-8")
+            projection = build_media_resolve_batch_input({
+                "batch_id": batch_id,
+                "results": [{"post_id": 9, "status": "ok", "editorial": {
+                    "game_name": None, "site_relevance": {"decision": "process"},
+                }}],
+            }, root, media_source_policy="credit_only")
+            self.assertEqual(projection["status"], "required")
+            self.assertEqual(projection.get("blocked_posts", []), [])
+            request = projection["posts"][0]
+            self.assertEqual(request["subject"], title)
+            self.assertEqual(request["inline_deficit"], 2)
+            self.assertFalse(request["featured_required"])
+
     def test_multi_game_listicle_media_targets_each_game_h2_separately(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
