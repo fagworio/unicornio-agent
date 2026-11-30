@@ -63,6 +63,17 @@ def manifest_hash(manifest: dict[str, Any]) -> str:
     return _sha256(canonical_json(manifest))
 
 
+def wordpress_manifest_inputs(meta: Any) -> tuple[dict[str, Any], str]:
+    """Project the exact stored (or about-to-be-written) WordPress fields."""
+    values = meta if isinstance(meta, dict) else {}
+    original_link = values.get("original_link")
+    return {
+        "title": values.get("rank_math_title") or "",
+        "meta_description": values.get("rank_math_description") or "",
+        "focus_keyword": values.get("rank_math_focus_keyword") or "",
+    }, original_link if isinstance(original_link, str) else ""
+
+
 def current_manifest_hash(
     post: dict[str, Any],
     stored_manifest: dict[str, Any] | None,
@@ -79,19 +90,14 @@ def current_manifest_hash(
     meta = post.get("meta") if isinstance(post.get("meta"), dict) else {}
     content = post.get("content") or {}
     raw = content.get("raw") if isinstance(content, dict) else None
-    seo = {
-        "title": meta.get("rank_math_title") or "",
-        "meta_description": meta.get("rank_math_description") or "",
-        "focus_keyword": meta.get("rank_math_focus_keyword") or "",
-    }
-    original_link = meta.get("original_link") or ""
+    seo, original_link = wordpress_manifest_inputs(meta)
     stored = stored_manifest if isinstance(stored_manifest, dict) else {}
     candidate = {
         "post_id": post.get("id"),
         "content_hash": _sha256(raw if isinstance(raw, str) else ""),
         "featured_media": post.get("featured_media") if isinstance(post.get("featured_media"), int) else None,
         "seo_hash": _sha256(canonical_json(seo)),
-        "original_link": original_link if isinstance(original_link, str) else "",
+        "original_link": original_link,
         "editorial_hash": stored.get("editorial_hash", ""),
         "policy_version": stored.get("policy_version", policy_version),
     }

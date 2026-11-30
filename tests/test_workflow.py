@@ -1209,6 +1209,39 @@ class WorkflowTests(unittest.TestCase):
             )
             self.assertEqual(client.updated[0][1]["meta"]["_ai_editor_decision"], "process")
 
+    def test_apply_manifest_matches_wordpress_fields_as_written(self):
+        from unicornio_editor.manifest import manifest_matches, parse_manifest
+
+        for padded_seo, padded_source in ((True, False), (False, True), (True, True)):
+            with self.subTest(padded_seo=padded_seo, padded_source=padded_source), tempfile.TemporaryDirectory() as directory:
+                post = self.post()
+                if padded_source:
+                    post["meta"]["original_link"] = f'  {post["meta"]["original_link"]}  '
+                editorial = editorial_payload()
+                if padded_seo:
+                    editorial["seo"] = {key: f"  {value}  " for key, value in editorial["seo"].items()}
+                client = FakeClient(post)
+                config = self.config(False)
+                outcome = apply_editorial(client, config, Path(directory), 42, editorial)
+
+                self.assertTrue(outcome["wordpress_changed"])
+                meta = client.post["meta"]
+                manifest = parse_manifest(meta["_hermes_ready_manifest"])
+                self.assertTrue(manifest_matches(
+                    client.post, manifest, meta["_hermes_ready_hash"], policy_version=config.policy_version,
+                ))
+                self.assertIsNotNone(manifest)
+                assert manifest is not None
+                self.assertEqual(manifest["original_link"], post["meta"]["original_link"])
+                self.assertEqual(meta["rank_math_focus_keyword"], "videogame")
+
+                # Real edits are not made equivalent by broader normalization.
+                for field in ("rank_math_focus_keyword", "original_link"):
+                    changed = {**client.post, "meta": {**meta, field: f"{meta[field]} outro"}}
+                    self.assertFalse(manifest_matches(
+                        changed, manifest, meta["_hermes_ready_hash"], policy_version=config.policy_version,
+                    ))
+
     def test_apply_clears_blocked_and_uncertain_markers_on_success(self):
         # Fix do loop: re-aplicar com sucesso remove editorial.blocked.json e
         # uncertain.json — sem isso o post ficaria "blocked" para sempre e o

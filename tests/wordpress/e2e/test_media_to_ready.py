@@ -2027,7 +2027,7 @@ def test_v1_stale_partial_quota_recomputes_two_of_four_and_reaches_ready(wordpre
 
 def _v1_mixed_rework_resume(
     case, monkeypatch, *, fixture_prefix, required, retained_inline, paragraphs, observation,
-    cover_shadow=False, stale_partial_quota=False,
+    cover_shadow=False, stale_partial_quota=False, padded_revised_seo=False,
 ):
     """Real WP writes and readback; local deterministic image and video evidence."""
     from dataclasses import replace
@@ -2228,6 +2228,8 @@ def _v1_mixed_rework_resume(
         assert assembly["assembled"] == 1, assembly
         assert len(resolved["items"][0]["editorial"]["media_plan"]) == deficit
         revised = resolved["items"][0]["editorial"]
+        if padded_revised_seo:
+            revised = {**revised, "seo": {key: f"  {value}  " for key, value in revised["seo"].items()}}
         second = batch("mixed-resume", (first_id, revised))[0]
         assert second["status"] == "ready", second
         assert len(uploads) - uploads_before == deficit
@@ -2240,12 +2242,16 @@ def _v1_mixed_rework_resume(
         if cover_shadow:
             assert case.client.get_media(original["id"])["media_details"]["width"] == 800
         assert final["status"] == "pending" and final["meta"]["_hermes_state"] == "ready"
-        if cover_shadow or stale_partial_quota:
+        if cover_shadow or stale_partial_quota or padded_revised_seo:
             from unicornio_editor.manifest import manifest_matches, parse_manifest
 
             meta = final["meta"]
             assert manifest_matches(final, parse_manifest(meta["_hermes_ready_manifest"]),
                                     meta["_hermes_ready_hash"], policy_version=config.policy_version)
+            if padded_revised_seo:
+                assert meta["rank_math_title"] == revised["seo"]["title"].strip()
+                assert meta["rank_math_description"] == revised["seo"]["meta_description"].strip()
+                assert meta["rank_math_focus_keyword"] == revised["seo"]["focus_keyword"].strip()
             assert all(row["media_url"] in urls for row in saved_rows if not row.get("featured")), urls
         assert not receipt_path.exists()
         calls_before = len(source.operations)
@@ -2272,7 +2278,7 @@ def test_v1_three_to_four_ready_then_reconciles_divergent_publish_readback(
     scenario = "v1_three_to_four_publisher_reconciliation"
     _v1_mixed_rework_resume(
         case, monkeypatch, fixture_prefix=scenario, required=4, retained_inline=3,
-        paragraphs=24, observation=scenario,
+        paragraphs=24, observation=scenario, padded_revised_seo=True,
     )
     post_id = case.post_id(f"{scenario}_first")
     get_post = case.client.get_post

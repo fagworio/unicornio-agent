@@ -35,6 +35,7 @@ from .manifest import (
     manifest_matches,
     parse_manifest,
     serialize_manifest,
+    wordpress_manifest_inputs,
 )
 from .media.converter import (
     MediaConversionError,
@@ -2108,19 +2109,22 @@ def _apply_editorial_unlocked(
             "trailer_search_status": trailer_status,
             "reason": "WordPress post changed during apply preflight; refusing stale overwrite",
         }
+    seo_meta = build_meta(editorial["seo"])
+    manifest_seo, _ = wordpress_manifest_inputs(seo_meta)
+    _, manifest_source = wordpress_manifest_inputs(latest.get("meta"))
     manifest = build_ready_manifest(
         post_id=post_id,
         content=content,
         featured_media=featured_id or latest.get("featured_media"),
-        seo=editorial["seo"],
-        original_link=original_link_of(post),
+        seo=manifest_seo,
+        original_link=manifest_source,
         editorial=editorial_with_media,
         policy_version=config.policy_version,
     )
     update_payload: dict[str, Any] = {
         "content": {"raw": content},
         "meta": {
-            **build_meta(editorial["seo"]),
+            **seo_meta,
             **build_processing_markers(
                 editorial["site_relevance"]["decision"],
                 editorial["site_relevance"]["confidence"],
@@ -2144,7 +2148,7 @@ def _apply_editorial_unlocked(
     if final_readback and media_progress is not None:
         staged_payload = {
             **update_payload,
-            "meta": {**build_meta(editorial["seo"]), **build_processing_markers(
+            "meta": {**seo_meta, **build_processing_markers(
                 editorial["site_relevance"]["decision"],
                 editorial["site_relevance"]["confidence"],
             )},
