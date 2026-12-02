@@ -197,6 +197,19 @@ For an event or voting guide whose subject is the event, use game_name=null
 even if it names several nominees. Preserve factual mentions in the text.
 If several games are themselves subjects (for example, a comparison or a
 list of game recommendations), return semicolon-delimited game names.
+For a non-list article genuinely about multiple games, give each source-backed
+game one distinct H2 naming it and substantive prose of its own. Do not turn
+incidental mentions, platform lists, nominees or background examples into game
+sections. If source-supported text is already in the right shape, keep it.
+In ordinary articles use substantive paragraphs and natural sentence breaks;
+do not add filler, blank paragraphs or invented detail to improve layout.
+If requirements.editorial_structure identifies a numbered-list mismatch,
+check the source and reconcile the headline count with the actual supported
+items, preserving their facts and grouping. Distinguish list items from
+auxiliary subheadings; do not pad, silently discard valid items, or assert a
+count the source cannot support. Keep true numbered lists as lists.
+These are text changes only: leave media_plan empty and do not change a
+verified media_only_resume.
 game_name triggers deterministic trailer lookup; needs_trailer is not a search switch.
 Use needs_retry only when the text/SEO facts themselves
 cannot be handled safely. When decision=process, matched_topics MUST contain

@@ -598,7 +598,7 @@ def _plan_v1_normal_inline(
     retained_slots: tuple[int, ...] = (),
 ) -> tuple[str, list[dict[str, Any]], dict[str, Any] | None]:
     # Blank spacers must not earn slots that final HTML cleanup will remove.
-    if re.search(r"<img\b", html, re.IGNORECASE):
+    if retained_slots or re.search(r"<img\b", html, re.IGNORECASE):
         allow_restructure = False
     if allow_restructure:
         html = remove_empty_paragraphs(html)
@@ -625,6 +625,22 @@ def _plan_v1_normal_inline(
         if not audit["changed"]:
             raise
         repaired = normalized["html"]
+        # One split per original paragraph may leave a long paragraph with
+        # another safe sentence boundary. Allow one bounded additional pass.
+        if audit["final_paragraphs"] < audit["required_paragraphs"]:
+            second = normalize_normal_article_paragraphs(
+                repaired, required_paragraphs=audit["required_paragraphs"],
+                v1_safe_blocks_only=True,
+            )
+            if second["audit"]["changed"]:
+                repaired = second["html"]
+                for field in ("final_paragraphs", "final_words", "reason"):
+                    audit[field] = second["audit"][field]
+                audit["splits"] = [
+                    {**row, "pass": pass_number}
+                    for pass_number, rows in ((1, audit["splits"]), (2, second["audit"]["splits"]))
+                    for row in rows
+                ]
         try:
             replanned = plan_normal_media_insertions(repaired, inline)
         except MediaInsertionError as retry:
@@ -1452,6 +1468,19 @@ def _model_facing_context(envelope: dict[str, Any]) -> dict[str, Any]:
             ),
         },
     }
+    # Facts about prose structure, not an image quota or a request to find
+    # media. Do not suggest rewriting an already verified media-only resume.
+    if resume is None:
+        title = str(envelope.get("title") or "")
+        html = str(envelope.get("cleaned_html") or "")
+        categories = envelope.get("categories") or ()
+        promised = detect_list_format(title, html, categories)
+        if promised is not None:
+            actual = len(extract_list_items(title, html, categories))
+            if actual != promised:
+                context["requirements"]["editorial_structure"] = {
+                    "list_items_promised": promised, "list_items_in_prepared_body": actual,
+                }
     return context
 
 

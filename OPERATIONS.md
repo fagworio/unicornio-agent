@@ -46,6 +46,22 @@ mídia só é encerrada depois de confirmação REST do manifesto, hash, status
 e conteúdo. Um upload histórico sem registro transacional não se torna
 aprovado por estar na biblioteca.
 
+## Preparação de estrutura antes da mídia no V1
+
+O envelope editorial pode sinalizar uma divergência observada entre a
+contagem prometida e os itens estruturados do rascunho. O modelo deve
+conferir a fonte e corrigir o texto, sem ver a cota de imagens, inventar
+itens ou apagar conteúdo válido. Em matérias genuinamente multijogo,
+ele recebe a instrução de produzir uma seção escrita por jogo. A validação
+dos H2, dos alvos e da lista continua independente e por post.
+
+Em artigos comuns frescos, sem imagens nem progresso retido, a
+normalização de parágrafos pode tentar duas passagens no máximo, usando
+as mesmas quebras seguras de sentença. O segundo passe só ocorre quando o
+primeiro modificou o HTML mas ainda faltam parágrafos. Texto, cota e
+espaçamento permanecem inalterados; se o planejador continuar sem slots,
+descarta-se a reestruturação e os outros posts do lote seguem.
+
 ## Seleção de cards e diagnóstico de timeout
 
 `cards` percorre a fila em páginas leves (até 100 itens por consulta) e só
