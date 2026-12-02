@@ -61,6 +61,10 @@ Se a descoberta parar cedo (por volume suficiente ou pelo orçamento), o próxim
 houver tempo. O cursor local `work/v1-cards-scan.json` é apenas uma indicação
 de paginação, é reiniciado ao chegar ao fim e não altera elegibilidade nem
 rotação de preparação. O limite de 100 páginas consultadas por chamada permanece.
+Uma recusa de preparo por inconsistência comprovada do progresso parcial
+registra a vez na rotação para deixar os demais avançarem; não altera o
+estado, o retry ou o orçamento do post recusado. Falhas de autenticação,
+transporte ou de leitura não comprovam inconsistência e não avançam a vez.
 
 Em `cards --compact`, `pending_scan_complete=true` exige uma varredura
 contínua desde a primeira página que encontrou o fim. `false` com

@@ -7572,7 +7572,7 @@ def build_cards(
     diagnóstico da featured (existe? relevante? WebP? dimensões? ação) e, para
     posts bloqueados, o plano ``fix`` — o agente sabe o que corrigir SÓ pelo
     card, sem abrir blocked.json/checklist/logs/source. NEW e rework
-    dividem a fila; a preparação concluída avança a rotação persistida.
+    dividem a fila; preparo concluído ou recusa local comprovada avança a rotação.
     READY, adiamentos ativos e locks já observados nesta sessão não geram card.
     """
     from . import session_budget

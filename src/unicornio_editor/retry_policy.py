@@ -257,17 +257,30 @@ def v1_lane(state: str | None) -> str | None:
     return "recovery" if state in ("blocked", "uncertain") else None
 
 
-def record_v1_prepared(root: Path, lane: str | None, post_id: int, batch_id: str) -> None:
+def record_v1_prepare_turn(
+    root: Path, lane: str | None, post_id: int, batch_id: str, *, advisory: bool = False,
+) -> None:
+    """Rotate after prepare success or a verified, post-local refusal."""
     if lane is None:
         return
-    with _editorial_lock(root, ".v1-rotation.lock"):
-        state = v1_rotation(root)
-        previous = state.get(lane, {})
-        if (previous.get("post_id"), previous.get("batch_id")) == (post_id, batch_id):
-            return
-        turn = 1 + max((row["turn"] for row in state.values()), default=0)
-        state[lane] = {"post_id": post_id, "turn": turn, "batch_id": batch_id}
-        _atomic_write_json(_v1_rotation_path(root), state)
+    try:
+        with _editorial_lock(root, ".v1-rotation.lock", blocking=not advisory):
+            state = v1_rotation(root)
+            previous = state.get(lane, {})
+            if (previous.get("post_id"), previous.get("batch_id")) == (post_id, batch_id):
+                return
+            turn = 1 + max((row["turn"] for row in state.values()), default=0)
+            state[lane] = {"post_id": post_id, "turn": turn, "batch_id": batch_id}
+            _atomic_write_json(_v1_rotation_path(root), state)
+    except (OSError, ValueError):
+        if not advisory:
+            raise
+        # The fairness hint must not hide the original refusal or stop its
+        # siblings if the advisory lock or cursor is unavailable.
+
+
+def record_v1_prepared(root: Path, lane: str | None, post_id: int, batch_id: str) -> None:
+    record_v1_prepare_turn(root, lane, post_id, batch_id)
 
 
 # Advisory pagination only: never grants eligibility or changes the preparation

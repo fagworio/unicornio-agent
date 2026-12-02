@@ -611,3 +611,102 @@ def test_cards_cli_continues_past_terminal_pages_without_hydrating_them(
         assert client.pages == expected_pages
         assert client.hydrated == expected
         assert result["has_more_pending"] and not result["pending_scan_complete"]
+
+
+def test_partial_prepare_refusal_yields_next_cli_turn_without_changing_post(
+    tmp_path, configure, capsys, monkeypatch,
+):
+    import copy
+    import json
+
+    from unicornio_editor import cli
+    from unicornio_editor.retry_policy import v1_rotation
+
+    class LightweightClient(Client):
+        def list_pending_card_candidates(self, **options):
+            return [
+                {key: row[key] for key in ("id", "status", "modified_gmt", "meta")}
+                for row in self.list_pending(**options)
+            ]
+
+    client = LightweightClient({
+        1: make(1, "partial"), 2: make(2, "partial"),
+        3: make(3), 4: make(4),
+    })
+    before = copy.deepcopy(client.posts[1])
+    # Post 1 is locally inconsistent (missing receipt); post 2 is resumable.
+    directory = tmp_path / "backups/2"
+    directory.mkdir(parents=True)
+    (directory / "editorial.partial.json").write_text(json.dumps({
+        "state": "partial", "kind": "media", "accepted_media": [],
+        "required": 2, "completed": 0, "missing": 2,
+    }))
+    monkeypatch.setattr(cli, "load_config", lambda **kwargs: configure)
+    monkeypatch.setattr(cli, "WordPressClient", lambda _config: client)
+
+    def cards():
+        assert cli.main(["cards", "--compact", "--root", str(tmp_path), "--limit", "2"]) == 0
+        return [row["id"] for row in json.loads(capsys.readouterr().out)["cards"]]
+
+    def prepare(post_ids):
+        assert cli.main(["prepare-batch", *(str(i) for i in post_ids), "--root", str(tmp_path)]) == 0
+        return json.loads(capsys.readouterr().out)["items"]
+
+    monkeypatch.setenv("HERMES_SESSION_ID", "prepare-refusal-first")
+    assert cards() == [1, 3]
+    refused, prepared = prepare([1, 3])
+    assert (refused["status"], refused["error_code"]) == ("error", "partial_resume_manifest_invalid")
+    assert prepared["status"] == "prepared"
+    # A terminal control fixture removes the first healthy NEW from the next sample.
+    client.posts[3]["meta"]["_hermes_state"] = "ready"
+    assert v1_rotation(tmp_path)["partial"]["post_id"] == 1
+
+    monkeypatch.setenv("HERMES_SESSION_ID", "prepare-refusal-second")
+    assert cards() == [2, 4]
+    assert [row["status"] for row in prepare([2, 4])] == ["prepared", "prepared"]
+    assert client.posts[1] == before
+    assert not (tmp_path / "backups/1/editorial.defer.json").exists()
+    assert not (tmp_path / "backups/1/editorial.partial.json").exists()
+
+
+@pytest.mark.parametrize("failure", ["auth", "transport", "filesystem", "systemic"])
+def test_partial_prepare_transient_or_system_failure_does_not_advance_turn(
+    tmp_path, configure, monkeypatch, failure,
+):
+    from unicornio_editor import batch
+    from unicornio_editor.retry_policy import v1_rotation
+    from unicornio_editor.wordpress import WordPressError
+    from unicornio_editor.workflow import V1PartialResumeError, WorkflowError
+
+    def fail_context(**kwargs):
+        if failure in {"auth", "transport"}:
+            error = WordPressError(failure, status_code=403 if failure == "auth" else 503)
+            raise V1PartialResumeError("partial_attachment_unverified", post_id=1) from error
+        if failure == "filesystem":
+            try:
+                raise PermissionError("receipt inaccessible")
+            except PermissionError as exc:
+                try:
+                    raise WorkflowError("partial_manifest_invalid") from exc
+                except WorkflowError as wrapped:
+                    raise V1PartialResumeError("partial_resume_manifest_invalid", post_id=1) from wrapped
+        raise RuntimeError("systemic prepare failure")
+
+    monkeypatch.setattr(batch, "_context_for_post", fail_context)
+    result = prepare_batch(Client({1: make(1, "partial")}), configure, tmp_path, [1])
+    assert result["items"][0]["status"] == "error"
+    assert v1_rotation(tmp_path) == {}
+
+
+def test_partial_prepare_refusal_survives_unavailable_rotation_write(
+    tmp_path, configure, monkeypatch,
+):
+    from unicornio_editor import retry_policy
+
+    def unavailable(path, value):
+        raise PermissionError("rotation write unavailable")
+
+    monkeypatch.setattr(retry_policy, "_atomic_write_json", unavailable)
+    result = prepare_batch(Client({1: make(1, "partial")}), configure, tmp_path, [1])
+    assert result["items"][0]["error_code"] == "partial_resume_manifest_invalid"
+    assert retry_policy.v1_rotation(tmp_path) == {}

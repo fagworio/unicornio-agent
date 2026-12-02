@@ -18,7 +18,7 @@ from typing import Any, Iterable
 from . import session_budget
 from .checklist import v1_image_quota
 from .eligibility import resolve_post_eligibility
-from .retry_policy import record_v1_prepared, v1_deferral, v1_lane
+from .retry_policy import record_v1_prepare_turn, record_v1_prepared, v1_deferral, v1_lane
 from .html_cleaner import remove_empty_paragraphs
 from .language import detect_language, localization_required
 from .media.relevance import extract_entities
@@ -1455,6 +1455,29 @@ def _model_facing_context(envelope: dict[str, Any]) -> dict[str, Any]:
     return context
 
 
+def _is_post_local_resume_refusal(exc: V1PartialResumeError) -> bool:
+    if exc.error_code not in {
+        "partial_resume_manifest_invalid",
+        "partial_resume_unbound",
+        "partial_resume_source_changed",
+        "partial_resume_listicle_requires_review",
+        "partial_attachment_record_invalid",
+        "partial_attachment_changed",
+        "retained_media_manifest_invalid",
+    }:
+        return False
+    cause = exc.__cause__
+    while cause is not None:
+        # A local absent receipt is an invariant failure. A failed read
+        # (permissions, I/O, upstream/auth) is not evidence of an invalid one.
+        if isinstance(cause, WordPressError) or (
+            isinstance(cause, OSError) and not isinstance(cause, FileNotFoundError)
+        ):
+            return False
+        cause = cause.__cause__
+    return True
+
+
 def prepare_batch(
     client: Any,
     config: Any,
@@ -1530,14 +1553,27 @@ def prepare_batch(
                 prepared = prepare_post(
                     client, root, post_id, config=config, lock_handle=lock_handle
                 )
-                envelope = _context_for_post(
-                    post=post,
-                    prepared=prepared,
-                    batch_id=batch_id,
-                    config=config,
-                    client=client,
-                    root=root,
-                )
+                lane = v1_lane(eligibility.state)
+                try:
+                    envelope = _context_for_post(
+                        post=post,
+                        prepared=prepared,
+                        batch_id=batch_id,
+                        config=config,
+                        client=client,
+                        root=root,
+                    )
+                except V1PartialResumeError as exc:
+                    # A deterministically refused, old PARTIAL may otherwise
+                    # keep the sole rework slot forever. Advance only rotation,
+                    # never eligibility, the cooldown, or the work budget.
+                    if (
+                        not config.dry_run and lane in {"partial", "recovery"}
+                        and _is_post_local_resume_refusal(exc)
+                    ):
+                        lock_handle.assert_owned()
+                        record_v1_prepare_turn(root, lane, post_id, batch_id, advisory=True)
+                    raise
                 context_file = directory / f"post-{post_id}.json"
                 _write_json(context_file, {
                     **envelope, "queue_source_signature": _post_write_guard_signature(post),
@@ -1548,7 +1584,7 @@ def prepare_batch(
                     **prepared, "queue_batch_id": batch_id,
                 })
                 if not config.dry_run:
-                    record_v1_prepared(root, v1_lane(eligibility.state), post_id, batch_id)
+                    record_v1_prepared(root, lane, post_id, batch_id)
                 contexts.append(_model_facing_context(envelope))
                 items.append(
                     {
