@@ -427,3 +427,14 @@ ID; se não, converte o mesmo arquivo e reaproveita a conversão verificada
 nas próximas tentativas. A capa não é avaliada semanticamente e o resolver
 não procura substitutas. Se não houver capa, o post fica fora de READY até
 a inclusão manual no WordPress. A política do V2 não muda.
+
+### H2 antes da busca de mídia V1
+
+Em `credit_only`, o resultado editorial recém-gerado de um post V1 novo
+pode receber H2 para jogos já identificados no texto e na fonte. O reparo
+preserva o texto e nomeia uma seção genérica inequívoca ou insere um H2
+antes de um parágrafo de abertura inequívoco. Formatos protegidos, listas,
+mídia já presente, retomadas, menções incidentais e casos ambíguos não são
+reescritos. A atribuição aos slots, os limites e o checklist continuam os
+mesmos. O hash do output reparado é registrado antes da busca e o apply verifica
+que a fonte do WordPress ainda corresponde ao preparo.

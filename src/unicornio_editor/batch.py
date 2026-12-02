@@ -30,6 +30,7 @@ from .media.inserter import (
     normalize_normal_article_paragraphs,
     ordinary_game_media_slots,
     plan_normal_media_insertions,
+    restore_game_section_headings,
     select_game_media_slots,
 )
 from .media.text import sanitize_title, split_game_names
@@ -278,6 +279,48 @@ def _multi_game_media_targets(
             "subject": subject, "query": " ".join(game_names), "replacement_reserve": 1,
         })
     return targets
+
+
+def normalize_batch_game_headings(batch: dict[str, Any], root: Path, *, media_source_policy: str) -> None:
+    """Repair fresh V1 editorial output before signing it or planning media."""
+    if media_source_policy != "credit_only":
+        return
+    directory = batch_directory(root, batch["batch_id"])
+    for item in batch["results"]:
+        editorial = item.get("editorial") or {}
+        if item["status"] != "ok" or (editorial.get("site_relevance") or {}).get("decision") != "process":
+            continue
+        names = split_game_names(editorial.get("game_name"))
+        if len(names) < 2 or editorial.get("media_plan"):
+            continue
+        try:
+            context = json.loads((directory / f'post-{item["post_id"]}.json').read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(context, dict) or context.get("post_id") != item["post_id"]:
+            continue
+        signature = context.get("queue_source_signature")
+        if (
+            context.get("fresh_media_layout_source") is not True
+            or not isinstance(signature, str) or not re.fullmatch(r"[0-9a-f]{64}", signature)
+            or context.get("partial_resume") or context.get("v1_media_progress")
+        ):
+            continue
+        html = editorial.get("cleaned_html") or context.get("cleaned_html")
+        if not isinstance(html, str):
+            continue
+        categories = editorial.get("categories") or context.get("categories") or ()
+        original_title = str(context.get("title") or "")
+        titles = (original_title, str(editorial.get("title") or original_title))
+        if any(detect_list_format(title, html, categories) is not None for title in titles):
+            continue
+        source = f"{original_title} {context.get('source_content') or ''}"
+        repaired = restore_game_section_headings(html, names, source_html=source)
+        if repaired == html or any(detect_list_format(title, repaired, categories) is not None for title in titles):
+            continue
+        editorial["cleaned_html"] = repaired
+        item["media_layout_source_signature"] = signature
+        item.setdefault("normalizations", []).append("game_section_headings_restored")
 
 
 def build_media_resolve_batch_input(
@@ -1001,6 +1044,9 @@ def load_editorial_batch(path: Path | str) -> dict[str, Any]:
                 else None
             ),
             "editorial": editorial if isinstance(editorial, dict) else {},
+            **({"media_layout_source_signature": item["media_layout_source_signature"]}
+               if isinstance(item.get("media_layout_source_signature"), str)
+               and re.fullmatch(r"[0-9a-f]{64}", item["media_layout_source_signature"]) else {}),
         })
     return {
         "schema_version": BATCH_SCHEMA_VERSION,
@@ -1606,6 +1652,7 @@ def prepare_batch(
                 context_file = directory / f"post-{post_id}.json"
                 _write_json(context_file, {
                     **envelope, "queue_source_signature": _post_write_guard_signature(post),
+                    "fresh_media_layout_source": _is_v1_fresh_media_layout_source(post, root, post_id),
                 })
                 # Keep the legacy single-post artifact useful when a batch item is
                 # later processed by the existing apply/rework flow.

@@ -671,6 +671,88 @@ def ordinary_game_media_slots(
     return bound
 
 
+_SECTION_BLOCK_RE = re.compile(
+    r"<(?P<tag>h2|p)\b[^>]*>(?P<body>[\s\S]*?)</(?P=tag)>", re.IGNORECASE,
+)
+_GENERIC_GAME_HEADING_RE = re.compile(
+    r"(?:detalhes(?: do jogo)?|mais detalhes|visão geral|sobre o jogo|o jogo|"
+    r"destaque(?: \d+)?|oferta(?: \d+)?|jogo(?: \d+)?|item \d+)", re.IGNORECASE,
+)
+
+
+def restore_game_section_headings(html: str, game_names: list[str], *, source_html: str) -> str:
+    """Name clear existing sections; never generate prose or infer game names."""
+    # Preserve Gutenberg, nested sections, lists, images and embeds verbatim.
+    if (
+        len(game_names) < 2 or "[" in html or "]" in html
+        or re.search(r"<!--|<(?:img|figure|picture|iframe|video|audio|pre|code|script|style)\b", html, re.IGNORECASE)
+    ):
+        return html
+    blocks = list(_SECTION_BLOCK_RE.finditer(html))
+    safe = _v1_safe_block_starts(html, ("h2", "p"))
+    previous = 0
+    for block in blocks:
+        if safe.get(block.start()) != () or html[previous:block.start()].strip():
+            return html
+        previous = block.end()
+    if not blocks or html[previous:].strip():
+        return html
+    if not all(contains_media_subject(source_html, name) for name in game_names):
+        return html
+
+    def subjects(block: re.Match[str]) -> list[str]:
+        return [name for name in game_names if contains_media_subject(block["body"], name)]
+
+    def lead(block: re.Match[str], name: str) -> bool:
+        # A body mention alone is not proof that a paragraph starts a section.
+        text = plain_text(block["body"]).casefold()
+        key = plain_text(name).casefold()
+        return (
+            bool(key) and _plain_word_count(block["body"]) >= 12
+            and bool(re.match(rf"^{re.escape(key)}(?=\s|[,:.!?–—]|$)", text))
+        )
+
+    heads = [index for index, block in enumerate(blocks) if block["tag"].casefold() == "h2"]
+    bound = [name for index in heads for name in subjects(blocks[index])]
+    if len(bound) != len(set(bound)) or any(len(subjects(blocks[index])) > 1 for index in heads):
+        return html
+    edits: list[tuple[int, str]] = []
+    for name in game_names:
+        if name in bound:
+            continue
+        # Insert into the heading-free lead only; do not split a titled
+        # section or move any existing paragraph across a heading.
+        prefix = blocks[:heads[0]] if heads else blocks
+        candidates = [
+            (block.start(), f"<h2>{escape(name)}</h2>")
+            for block in prefix
+            if block[0].lower().startswith("<p>") and subjects(block) == [name] and lead(block, name)
+        ]
+        for head_index, end_index in zip(heads, [*heads[1:], len(blocks)]):
+            head = blocks[head_index]
+            section = blocks[head_index + 1:end_index]
+            if (
+                not head[0].lower().startswith("<h2>") or "<" in head["body"]
+                or not _GENERIC_GAME_HEADING_RE.fullmatch(plain_text(head["body"]))
+                or not section or not lead(section[0], name)
+                or {subject for block in section for subject in subjects(block)} != {name}
+            ):
+                continue
+            candidates.append((head.end("body"), f": {escape(name)}"))
+        if len(candidates) != 1:
+            return html
+        edits.extend(candidates)
+    candidate = html
+    for offset, text in sorted(edits, reverse=True):
+        candidate = candidate[:offset] + text + candidate[offset:]
+    if candidate != html:
+        try:
+            ordinary_game_media_slots(candidate, game_names, source_html=source_html)
+        except MediaInsertionError:
+            return html
+    return candidate
+
+
 def select_game_media_slots(
     slots: dict[int, tuple[str, str]], count: int, *, minimum_spacing: int = 3,
     retained_counts: dict[str, int] | None = None,

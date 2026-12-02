@@ -128,20 +128,36 @@ def test_ambiguous_legacy_payload_does_not_demote_wordpress_ready(tmp_path, monk
     assert client.get_post(1)["meta"]["_hermes_ready_hash"] == "immutable-existing-proof"
 
 
-@pytest.mark.parametrize("mode", ["reject", "tamper", "accept_inline"])
+@pytest.mark.parametrize(("mode", "repair"), [
+    ("reject", False), ("tamper", False), ("accept_inline", False), ("accept_inline", True),
+])
 def test_ordinary_game_h2_targets_reach_real_vision_input_or_fail_closed_on_tamper(
-    tmp_path, monkeypatch, capsys, mode,
+    tmp_path, monkeypatch, capsys, mode, repair,
 ):
     config = Config(
         "wordpress", "http://wp.test", "/wp-json/wp/v2", media_source_policy="credit_only",
         vision_enabled=True, vision_api_key="synthetic", vision_detail="low", dry_run=False,
     )
-    client = Client([post(1, ORDINARY)])
+    body = ORDINARY
+    if repair:
+        def lead(name):
+            return f"<p>{name} recebeu uma atualização importante do estúdio com mudanças confirmadas para a próxima temporada.</p>"
+
+        body = (
+            PARAGRAPH * 2 + "<h2>Detalhes</h2>" + lead(ALPHA) + PARAGRAPH * 2
+            + "<h2>Oferta</h2>" + lead(BETA) + PARAGRAPH * 2
+        )
+    client = Client([post(1, body)])
     prepared = prepare_batch(client, config, tmp_path, [1])
     output = Path(prepared["editorial_input"]).with_name("editorial.output.json")
     data = {"schema_version": 1, "batch_id": prepared["batch_id"], "results": [
-        result(1, ORDINARY, f"{ALPHA}; {BETA}"),
+        result(1, body, f"{ALPHA}; {BETA}"),
     ]}
+    if repair:
+        from unicornio_editor.batch import normalize_batch_game_headings
+
+        normalize_batch_game_headings(data, tmp_path, media_source_policy="credit_only")
+        assert "game_section_headings_restored" in data["results"][0]["normalizations"]
     output.write_text(json.dumps(data))
     request = build_media_resolve_batch_input(data, tmp_path, media_source_policy="credit_only")
     assert request["status"] == "required", request
