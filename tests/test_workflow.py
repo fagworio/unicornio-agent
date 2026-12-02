@@ -2593,6 +2593,18 @@ class WorkflowTests(unittest.TestCase):
             ))
 
     def test_prepare_and_apply_batch_reuse_verified_partial_slots(self):
+        self._assert_prepare_and_apply_batch_reuse_verified_partial_slots(
+            paragraphs=12, required=4, retained_slots=((1, 101), (7, 102)),
+        )
+
+    def test_prepare_and_apply_batch_completes_six_with_only_two_new_images(self):
+        self._assert_prepare_and_apply_batch_reuse_verified_partial_slots(
+            paragraphs=20, required=6, retained_slots=((1, 101), (4, 105), (7, 102), (10, 106)),
+        )
+
+    def _assert_prepare_and_apply_batch_reuse_verified_partial_slots(
+        self, *, paragraphs, required, retained_slots,
+    ):
         from unicornio_editor.batch import (
             build_media_resolve_batch_input, merge_media_manifest_into_editorial,
             prepare_batch, resolve_batch_editorial_defaults,
@@ -2603,7 +2615,7 @@ class WorkflowTests(unittest.TestCase):
         paragraph = (
             "A notícia sobre videogame descreve detalhes do lançamento e novidades nos jogos. " * 5
         ).strip()
-        body = "<h2>Detalhes do lançamento</h2>" + f"<p>{paragraph}</p>" * 12
+        body = "<h2>Detalhes do lançamento</h2>" + f"<p>{paragraph}</p>" * paragraphs
 
         class Client(FakeClient):
             def get_media(self, media_id):
@@ -2638,12 +2650,15 @@ class WorkflowTests(unittest.TestCase):
             client = Client(post)
             payload["cleaned_html"] = body
             payload["game_name"] = "Videogame"
-            existing = [accepted(1, 101), accepted(7, 102)]
+            existing = [accepted(slot, media_id) for slot, media_id in retained_slots]
             with mock.patch("unicornio_editor.workflow._execute_media_plan",
                             return_value=(existing, None, "")):
                 first = apply_editorial(client, self.config(False), root, 42, payload)
             self.assertEqual(first["status"], "partial")
-            self.assertEqual((first["partial"]["completed"], first["partial"]["required"]), (2, 4))
+            self.assertEqual(
+                tuple(first["partial"][key] for key in ("completed", "required", "missing")),
+                (len(existing), required, 2),
+            )
             self.assertEqual(client.get_post(42)["content"]["raw"], body)
             client.post["meta"]["_hermes_next_retry_at"] = ""
             config = self.config(False)
@@ -2802,14 +2817,15 @@ class WorkflowTests(unittest.TestCase):
                 "unicornio_editor.workflow.download_image", side_effect=download,
             ):
                 second = _apply_editorial_batch(client, config, root, batch, compact=False)
-            self.assertEqual(checked_bytes, [101, 102])
+            self.assertEqual(checked_bytes, [row["media_id"] for row in existing])
             self.assertEqual(second["ready"], 1, second["posts"])
             self.assertEqual(submitted, [f"https://images.test/videogame-{i}.webp" for i in (103, 104)])
             readback = client.get_post(42)
             self.assertEqual(readback["status"], "pending")
             final_body = readback["content"]["raw"]
-            for i in (101, 102, 103, 104):
-                self.assertEqual(final_body.count(f"https://wp.test/videogame-{i}.webp"), 1)
+            self.assertEqual(final_body.count("<img"), required)
+            for media_id in [*(row["media_id"] for row in existing), 103, 104]:
+                self.assertEqual(final_body.count(f"https://wp.test/videogame-{media_id}.webp"), 1)
             self.assertTrue(manifest_matches(
                 readback, parse_manifest(readback["meta"]["_hermes_ready_manifest"]),
                 readback["meta"]["_hermes_ready_hash"], policy_version=config.policy_version,
