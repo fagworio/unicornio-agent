@@ -710,3 +710,39 @@ def test_partial_prepare_refusal_survives_unavailable_rotation_write(
     result = prepare_batch(Client({1: make(1, "partial")}), configure, tmp_path, [1])
     assert result["items"][0]["error_code"] == "partial_resume_manifest_invalid"
     assert retry_policy.v1_rotation(tmp_path) == {}
+
+
+def test_cards_cli_excludes_attempted_posts_and_refills_without_mutating_them(
+    tmp_path, configure, capsys, monkeypatch,
+):
+    import copy
+    import json
+
+    from unicornio_editor import cli, session_budget
+
+    client = Client({i: make(i) for i in range(1, 7)})
+    monkeypatch.setenv("HERMES_SESSION_ID", "continue-after-preflight")
+    monkeypatch.setattr(cli, "load_config", lambda **_kwargs: configure)
+    monkeypatch.setattr(cli, "WordPressClient", lambda _options: client)
+    before = copy.deepcopy(client.posts)
+
+    def select(*extra):
+        assert cli.main(["cards", "--compact", "--root", str(tmp_path), "--limit", "2", *extra]) == 0
+        data = json.loads(capsys.readouterr().out)
+        assert data["session"]["posts_touched_count"] == 0
+        return [row["id"] for row in data["cards"]]
+
+    assert select() == [1, 2]
+    # Neither result should consume a touch or keep the first two IDs in the
+    # next offer when the operator resumes the same queue.
+    monkeypatch.setattr(cli, "preflight_apply_candidate", lambda *_: (False, "H2 por jogo ausente"))
+    batch = {
+        "schema_version": 1, "batch_id": "blocked-layout",
+        "items": [{"post_id": i, "editorial": {}} for i in (1, 2)],
+    }
+    result = _apply_editorial_batch(client, configure, tmp_path, batch)
+    assert [item["status"] for item in result["posts"]] == ["preflight_blocked", "preflight_blocked"]
+    assert session_budget.status(tmp_path, configure)["posts_touched"] == []
+    assert select("--exclude-post-id", "1", "--exclude-post-id", "2") == [3, 4]
+    assert select() == [1, 2]  # no persisted blacklist or cooldown
+    assert client.posts == before

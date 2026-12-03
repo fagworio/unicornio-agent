@@ -89,6 +89,28 @@ mesmo que `_hermes_state` esteja ausente ou inválido; ele não vira `NEW` e nã
 é migrado automaticamente. Estados incertos permanecem bloqueados. Use uma
 migração administrativa explícita somente quando houver evidência segura.
 
+<!-- v1-queue-continuation:start -->
+### Continuar a fila após bloqueio de um post
+
+1. Retenha os IDs de cada resposta de `cards` em uma fila de trabalho local. Execute
+   todos os ainda não tentados em microbatches de até dois, nos limites da sessão.
+   Um bloqueio individual de H2/layout, checklist, mídia ou retomada não encerra a sessão.
+2. Use os resultados por ID de `prepare-batch`/`apply-batch`: siga somente com os
+   itens preparados e deixe os demais para o próximo ciclo elegível. Se a mídia
+   reportar bloqueio por ID, não busque imagens desse post; use o fluxo de apply
+   documentado acima para registrar o resultado e avance com os demais. Ausência
+   de `media_only_resume` não é veto: `v1_media_progress` tem verificação própria.
+   Nunca repare ou substitua um checkpoint não verificável para forçar passagem.
+3. Depois de drenar os IDs já retornados, se houver vagas e nenhum stop global,
+   consulte `cards --compact --root . --exclude-post-id ID1 --exclude-post-id ID2`
+   com todos os IDs já tentados nesta sessão, inclusive recusados antes do apply.
+   Não abandone os cards já descobertos por vê-los novamente numa varredura parcial.
+4. Encerre por `count=0`, `stop`, meta/teto da sessão, sinais de falha global
+   (por exemplo, integridade, indisponibilidade REST ou backoff ativo do provider)
+   ou limite de tempo da execução. Informe o motivo e os IDs deixados para outra
+   rodada. Não reexecute post recusado na mesma sessão nem aumente o orçamento.
+<!-- v1-queue-continuation:end -->
+
 ### Bloqueios individuais de lock em batches
 
 - `lock_blocked` significa bloqueio individual, não falha global da fila.

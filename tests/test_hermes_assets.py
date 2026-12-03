@@ -21,6 +21,17 @@ class HermesAssetsTests(unittest.TestCase):
         self.assertIn("5 posts READY", content)
         self.assertIn("liberam a vaga", content)
 
+    def test_v1_queue_continuation_contract_is_in_runtime_skill_and_installer(self):
+        skill = (ROOT / "hermes" / "SKILL.md").read_text()
+        installer = (ROOT / "hermes" / "cron-install.sh").read_text()
+        section = skill.split("<!-- v1-queue-continuation:start -->")[1].split(
+            "<!-- v1-queue-continuation:end -->"
+        )[0]
+        for item in ("H2/layout", "v1_media_progress", "--exclude-post-id", "count=0", "backoff"):
+            self.assertIn(item, section)
+        self.assertIn("bloqueio individual (lock, retomada, H2/layout", installer)
+        self.assertIn("--exclude-post-id repetido", installer)
+
     def test_wordpress_meta_exposes_publish_operation_identity(self):
         content = (ROOT / "wp" / "mu-plugins" / "unicornio-rest-meta.php").read_text()
         self.assertIn("'_ai_editor_publish_operation_id'", content)

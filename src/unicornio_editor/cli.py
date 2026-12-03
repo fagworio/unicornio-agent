@@ -424,6 +424,10 @@ def build_parser() -> argparse.ArgumentParser:
     cards_parser.add_argument("--root", type=Path, default=Path("."))
     cards_parser.add_argument("--limit", type=int, default=None, help="maximo de cartoes (default: EDITOR_BATCH_LIMIT)")
     cards_parser.add_argument(
+        "--exclude-post-id", type=int, action="append", default=[], metavar="POST_ID",
+        help="omitir um ID já tentado nesta sessão; pode ser repetido, não altera o post",
+    )
+    cards_parser.add_argument(
         "--compact", action="store_true",
         help="mantem apenas campos de decisao/acao por post (economia de contexto)",
     )
@@ -4626,7 +4630,10 @@ def main(argv: Sequence[str] | None = None) -> int:
                     _write_audit(args.root / "work" / "cards.latest.json", result)
             else:
                 result = (
-                    build_cards(client, config, args.root, per_page=per_page)
+                    build_cards(
+                        client, config, args.root, per_page=per_page,
+                        **({"exclude_post_ids": args.exclude_post_id} if args.exclude_post_id else {}),
+                    )
                     if per_page > 0
                     else {"count": 0, "cards": []}
                 )

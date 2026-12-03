@@ -62,6 +62,17 @@ primeiro modificou o HTML mas ainda faltam parágrafos. Texto, cota e
 espaçamento permanecem inalterados; se o planejador continuar sem slots,
 descarta-se a reestruturação e os outros posts do lote seguem.
 
+## Continuidade da sessão V1
+
+Um impedimento local não consome a vaga de um irmão. Drene o retorno de
+`cards` em microlotes de até dois; para buscar outros IDs, passe
+`--exclude-post-id ID` para cada ID já tentado. Essa exclusão só vale para a
+consulta e não muda o estado, retry ou os locks. A cópia instalada da skill
+`unicorniohater-editor` deve incluir a seção de continuidade ao implantar a
+mudança. Não reinstale o cron apenas para atualizar essa seção; preserve sua
+cadência, monitor e configurações. Em paradas, separe motivo por post de
+orçamento, tempo, instabilidade e integridade globais.
+
 ## Seleção de cards e diagnóstico de timeout
 
 `cards` percorre a fila em páginas leves (até 100 itens por consulta) e só

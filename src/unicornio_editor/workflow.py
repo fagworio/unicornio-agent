@@ -16,7 +16,7 @@ import tempfile
 import time
 import uuid
 from pathlib import Path
-from typing import Any, Callable, cast
+from typing import Any, Callable, Iterable, cast
 from urllib.parse import urlparse
 
 from .backup import SnapshotStore, atomic_write_text
@@ -7564,6 +7564,7 @@ def build_cards(
     root: Path,
     *,
     per_page: int | None = None,
+    exclude_post_ids: Iterable[int] = (),
 ) -> dict[str, Any]:
     """Cartões compactos por post para o agente (economia de tokens: UMA chamada).
 
@@ -7622,6 +7623,8 @@ def build_cards(
         return client.list_pending(page=page, per_page=per_page, include=include)
 
     skipped = session_budget.skipped_locked_posts(root, config)
+    # Explicit per-call exclusions do not persist or change post eligibility.
+    skipped.update(exclude_post_ids)
     if os.environ.get("HERMES_SESSION_ID"):
         skipped.update(session_budget.load_session(root, config)["posts_touched"])
     rotation = v1_rotation(root)
