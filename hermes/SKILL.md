@@ -111,6 +111,21 @@ migração administrativa explícita somente quando houver evidência segura.
    rodada. Não reexecute post recusado na mesma sessão nem aumente o orçamento.
 <!-- v1-queue-continuation:end -->
 
+<!-- v1-prepared-continuation:start -->
+**Decisão do preparo:** se `prepare-batch` retornar `next_step.command=editorial-generate-batch`,
+execute essa etapa com `next_step.input_file` para o microlote já preparado.
+`editorial_mode=standard` é válido inclusive para um post PARTIAL sem mídia
+retida verificável para reutilizar. A ausência de `partial_resume`, `binding`,
+`resume_draft` ou `media_only_resume` **não** veta um item `prepared`. O código
+já fez as verificações aplicáveis; não inspecione o checkpoint como pré-condição
+adicional nem modifique a entrada. `verified_media_resume` segue o mesmo
+comando, preservando a identidade editorial validada.
+Se não houver `next_step`, não gere para esse lote: trate os resultados por ID
+e prossiga para os demais cards, salvo sinal global ou limite real da sessão.
+Não encerre com `work_remaining` só por uma recusa individual ou pela ausência
+de um marcador opcional. Preserve as regras do teto, tempo, backoff e integridade.
+<!-- v1-prepared-continuation:end -->
+
 <!-- v1-cycle-receipt:start -->
 Ao encerrar a **sessão inteira** (não após cada microlote), registre o motivo com
 `unicornio-editor editorial-cycle-finish --reason MOTIVO --root .`. Use

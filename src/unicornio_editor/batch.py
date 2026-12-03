@@ -1767,11 +1767,15 @@ def prepare_batch(
                 })
                 if not config.dry_run:
                     record_v1_prepared(root, lane, post_id, batch_id)
-                contexts.append(_model_facing_context(envelope))
+                context = _model_facing_context(envelope)
+                contexts.append(context)
                 items.append(
                     {
                         "post_id": post_id,
                         "status": "prepared",
+                        "editorial_mode": (
+                            "verified_media_resume" if "media_only_resume" in context else "standard"
+                        ),
                         "title": envelope["title"],
                         "word_count": envelope["word_count"],
                         "required_inline_images": envelope["requirements"]["media_stage"][
@@ -1863,6 +1867,13 @@ def prepare_batch(
         },
     )
     manifest["editorial_input"] = str(editorial_input)
+    # The presence of an optional media checkpoint is not an execution decision.
+    # Only contexts that passed preparation enter the next stage.
+    manifest["next_step"] = {
+        "command": "editorial-generate-batch",
+        "input_file": str(editorial_input),
+        "post_ids": [context["post_id"] for context in contexts],
+    } if contexts else None
     _write_json(directory / "manifest.json", manifest)
     return {
         "schema_version": BATCH_SCHEMA_VERSION,
@@ -1874,6 +1885,7 @@ def prepare_batch(
         "failed": manifest["failed"],
         "items": items,
         "editorial_input": str(editorial_input),
+        "next_step": manifest["next_step"],
     }
 
 

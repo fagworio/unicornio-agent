@@ -746,3 +746,67 @@ def test_cards_cli_excludes_attempted_posts_and_refills_without_mutating_them(
     assert select("--exclude-post-id", "1", "--exclude-post-id", "2") == [3, 4]
     assert select() == [1, 2]  # no persisted blacklist or cooldown
     assert client.posts == before
+
+
+def test_prepared_partial_without_optional_binding_reaches_generator(
+    tmp_path, configure, capsys, monkeypatch,
+):
+    import copy
+    import json
+    from dataclasses import replace
+    from pathlib import Path
+
+    from unicornio_editor import cli, editorial_provider
+
+    client = Client({1: make(1, "partial"), 2: make(2), 3: make(3, "partial")})
+    initial = copy.deepcopy(client.posts)
+    retained = tmp_path / "backups/1/editorial.partial.json"
+    retained.parent.mkdir(parents=True)
+    retained.write_text(json.dumps({
+        "state": "partial", "kind": "media", "accepted_media": [],
+        "required": 2, "completed": 0, "missing": 2,
+    }))
+    manifest_bytes = retained.read_bytes()
+    config = replace(configure, editorial_provider="hermes")
+    monkeypatch.setenv("HERMES_SESSION_ID", "prepared-partial-without-binding")
+    monkeypatch.setattr(cli, "load_config", lambda **_kwargs: config)
+    monkeypatch.setattr(cli, "WordPressClient", lambda _options: client)
+    monkeypatch.setattr(editorial_provider, "hermes_command_available", lambda _command: True)
+    received = []
+
+    def generate(prompt, **_kwargs):
+        envelope = json.loads(prompt.split("\n\nInput envelope:\n", 1)[1])
+        received.extend(envelope["posts"])
+        return json.dumps({
+            "batch_id": envelope["batch_id"],
+            "results": [{
+                "post_id": context["post_id"], "status": "needs_retry",
+                "reason": "fonte nao sustenta os fatos", "editorial": {},
+            } for context in envelope["posts"]],
+        }), {}
+
+    monkeypatch.setattr(editorial_provider, "call_hermes_oneshot", generate)
+    assert cli.main(["prepare-batch", "1", "2", "--root", str(tmp_path)]) == 0
+    prepared = json.loads(capsys.readouterr().out)
+    assert [row["editorial_mode"] for row in prepared["items"]] == ["standard", "standard"]
+    step = prepared["next_step"]
+    assert step == {
+        "command": "editorial-generate-batch",
+        "input_file": prepared["editorial_input"],
+        "post_ids": [1, 2],
+    }
+    manifest = json.loads(Path(prepared["manifest"]).read_text())
+    assert manifest["next_step"] == step
+    assert cli.main([step["command"], step["input_file"], "--root", str(tmp_path)]) == 0
+    assert [context["post_id"] for context in received] == [1, 2]
+    assert all("media_only_resume" not in context for context in received)
+
+    # A genuinely invalid retained receipt is still refused, but that is per ID.
+    refused = prepare_batch(client, config, tmp_path, [3], batch_id="refused-only")
+    assert refused["next_step"] is None
+    assert refused["items"][0]["error_code"] == "partial_resume_manifest_invalid"
+    mixed = prepare_batch(client, config, tmp_path, [3, 2], batch_id="refused-and-healthy")
+    assert mixed["next_step"]["post_ids"] == [2]
+    assert Path(mixed["editorial_input"]).is_file()
+    assert retained.read_bytes() == manifest_bytes
+    assert client.posts == initial

@@ -561,12 +561,26 @@ def test_v1_layout_preflight_blocks_bad_lead_and_sibling_reaches_ready(wordpress
                 "title": title, "content": {"raw": short}, "featured_media": 0,
                 "meta": {"original_link": source_url, "_hermes_state": "new"},
             })
+        case.client.update_post(sibling_id, {"meta": {"_hermes_state": "partial"}})
+        partial_receipt = case.root / "backups" / str(sibling_id) / "editorial.partial.json"
+        partial_receipt.parent.mkdir(parents=True, exist_ok=True)
+        partial_receipt.write_text(json.dumps({
+            "state": "partial", "kind": "media", "accepted_media": [],
+            "required": 2, "completed": 0, "missing": 2,
+        }))
         blocked_before = case.client.get_post(bad_id)
         config = _automatic_pipeline_config(case, source, sibling_id)
         batch_id = "v1-layout-precheck-real-rest"
         monkeypatch.setenv("HERMES_SESSION_ID", batch_id)
         prepared = prepare_batch(case.client, config, case.root, [bad_id, sibling_id], batch_id=batch_id)
         assert prepared["prepared"] == 2, prepared
+        assert prepared["next_step"] == {
+            "command": "editorial-generate-batch",
+            "input_file": prepared["editorial_input"],
+            "post_ids": [bad_id, sibling_id],
+        }
+        assert [item["editorial_mode"] for item in prepared["items"]] == ["standard", "standard"]
+        assert case.client.get_post(sibling_id)["meta"]["_hermes_state"] == "partial"
 
         _persist_audited_trailer_absence(case.root, ready)
         blocked.update(
