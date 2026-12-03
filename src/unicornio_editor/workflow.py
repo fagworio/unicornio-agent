@@ -641,7 +641,57 @@ def verified_v1_media_progress(
             continue
         if _verified_v1_progress_asset(client, config, post_id, row):
             accepted.append(row)
-    return {**saved, "rows": accepted}
+    partial_inline = (
+        read_state(post).get("state") == STATE_PARTIAL
+        and manifest.get("state") == "partial"
+        and manifest.get("kind") == "media"
+        and any(not row.get("featured") for row in accepted)
+    )
+    resume_draft = None
+    if partial_inline and isinstance(manifest.get("resume_binding"), dict):
+        try:
+            draft = load_draft(root, post_id)
+        except WorkflowError:
+            draft = {}
+        body = draft.get("cleaned_html")
+        if (
+            isinstance(body, str) and body.strip()
+            and manifest["resume_binding"] == _v1_partial_binding(post, draft)
+            and tuple(saved["subject"]) == _v1_media_subject(draft)
+        ):
+            resume_draft = {
+                "cleaned_html": body, "game_name": draft.get("game_name"),
+                "seo": draft.get("seo"),
+            }
+    # Runtime projection only. Never persist these as independent proof.
+    return {**saved, "rows": accepted, "protect_partial_inline": partial_inline, "resume_draft": resume_draft}
+
+
+def bind_v1_media_progress_editorial(
+    progress: dict[str, Any], editorial: dict[str, Any],
+) -> dict[str, Any]:
+    """Reuse the verified draft's defaults on media-only resumes, not on rewrites."""
+    draft = progress.get("resume_draft")
+    if not isinstance(draft, dict):
+        return editorial
+    if (
+        editorial.get("cleaned_html") not in (None, draft["cleaned_html"])
+        or (editorial.get("game_name") or "") != (draft.get("game_name") or "")
+    ):
+        return editorial
+    result = {**editorial, "cleaned_html": draft["cleaned_html"]}
+    if result.get("seo") is None and isinstance(draft.get("seo"), dict):
+        result["seo"] = draft["seo"]
+    return result
+
+
+def guard_v1_partial_subject(progress: dict[str, Any], editorial: dict[str, Any]) -> None:
+    subject = tuple(progress.get("subject") or ())
+    matches = bool(subject and subject[0] and subject == _v1_media_subject(editorial))
+    if not matches and progress.get("protect_partial_inline"):
+        # Never replace a proven partial journal with an empty one just because
+        # the newly resolved editorial identity would not accept its rows.
+        raise V1PartialResumeError("partial_resume_subject_changed", post_id=progress["post_id"])
 
 
 def place_v1_retained_media(
@@ -750,6 +800,8 @@ class _V1MediaProgress:
             "subject": subject, "rows": [], "intents": {},
             "policy": [config.media_source_policy, config.policy_version, VISION_POLICY_VERSION],
         }
+        self.record.pop("protect_partial_inline", None)
+        self.record.pop("resume_draft", None)
         self.record.pop("ready_manifest", None)
         self.record.pop("ready_staged", None)
         self.record["source_title"] = _post_title(post)
@@ -1190,6 +1242,9 @@ def _apply_editorial_unlocked(
         verified_v1_media_progress(client, config, root, post, reconcile_uploads=True)
         if decision == "process" else None
     )
+    if media_progress is not None and media_progress.get("protect_partial_inline"):
+        editorial = resolve_editorial_defaults(bind_v1_media_progress_editorial(media_progress, editorial), post)
+        guard_v1_partial_subject(media_progress, editorial)
     if media_progress is None and not partial_manifest and partial_path.is_file():
         append_telemetry(root, "partial_manifest_orphaned", post_id=post_id)
     if media_progress is None and decision == "process" and state_before.get("state") == STATE_PARTIAL:
@@ -1830,7 +1885,12 @@ def _apply_editorial_unlocked(
                         {"resume_binding": _v1_partial_binding(post, editorial)}
                         if accepted and not _v1_is_listicle(
                             post, editorial, editorial["cleaned_html"],
-                        ) and (not prior_media or partial_resume is not None)
+                        ) and (
+                            not prior_media or partial_resume is not None or (
+                                media_progress is not None and media_progress.get("resume_draft") is not None
+                                and _v1_partial_binding(post, media_progress["resume_draft"]) == _v1_partial_binding(post, editorial)
+                            )
+                        )
                         else {}
                     ),
                     "featured": featured_manifest,

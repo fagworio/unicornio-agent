@@ -56,6 +56,8 @@ from .workflow import (
     prepare_post,
     resolve_editorial_defaults,
     place_v1_retained_media,
+    bind_v1_media_progress_editorial,
+    guard_v1_partial_subject,
     verified_v1_media_progress,
     verified_v1_partial_resume,
 )
@@ -117,7 +119,8 @@ def resolve_batch_editorial_defaults(
                     progress = verified_v1_media_progress(client, config, root, post) if config is not None else None
                     resume = verified_v1_partial_resume(client, root, post) if progress is None else None
                     if progress is not None:
-                        editorial = resolve_editorial_defaults(editorial, post)
+                        editorial = resolve_editorial_defaults(bind_v1_media_progress_editorial(progress, editorial), post)
+                        guard_v1_partial_subject(progress, editorial)
                         retained, cover = place_v1_retained_media(
                             progress, editorial, title=_post_title(post),
                             categories=editorial.get("categories") or post.get("categories") or (),
@@ -373,20 +376,24 @@ def build_media_resolve_batch_input(
                 partial_blocked.append({"post_id": post_id, "error_code": exc.error_code, "reason": str(exc)})
                 continue
             retained = resume["accepted"]
+        progress = context.get("v1_media_progress")
+        if isinstance(progress, dict):
+            if progress.get("finalization_pending"):
+                continue
+            editorial = bind_v1_media_progress_editorial(progress, editorial)
         title = sanitize_title(editorial.get("title") or context.get("title") or "")
         game_names = split_game_names(editorial.get("game_name"))
         game_name = game_names[0] if game_names else ""
         cleaned_html = editorial.get("cleaned_html")
         if not isinstance(cleaned_html, str) or not cleaned_html.strip():
             cleaned_html = str(context.get("cleaned_html") or "")
-        progress = context.get("v1_media_progress")
         retained_cover = None
         if isinstance(progress, dict):
-            if progress.get("finalization_pending"):
-                continue
             try:
+                media_editorial = {**editorial, "cleaned_html": cleaned_html}
+                guard_v1_partial_subject(progress, media_editorial)
                 retained, retained_cover = place_v1_retained_media(
-                    progress, {**editorial, "cleaned_html": cleaned_html}, title=str(context.get("title") or title),
+                    progress, media_editorial, title=str(context.get("title") or title),
                     categories=editorial.get("categories") or context.get("categories") or (),
                 )
             except V1PartialResumeError as exc:
@@ -1348,14 +1355,20 @@ def _context_for_post(
     state = read_state(post)
     progress = verified_v1_media_progress(client, config, root, post)
     resume = verified_v1_partial_resume(client, root, post) if progress is None else None
+    progress_draft = progress.get("resume_draft") if progress is not None else None
     if resume is not None:
         cleaned_html = resume["body"]
+    elif progress_draft is not None:
+        cleaned_html = progress_draft["cleaned_html"]
     entities = extract_entities(title=title, content_html=cleaned_html)
     words, _ = v1_image_quota(cleaned_html, title=title)
     images = (
         _reconcile_partial_media(cleaned_html, title, entities, resume["accepted"])[0]
         if resume is not None else _images_summary(cleaned_html, title, entities)
     )
+    if progress_draft is not None:
+        retained, _ = place_v1_retained_media(progress, progress_draft, title=title, categories=post.get("categories") or ())
+        images = _reconcile_partial_media(cleaned_html, title, entities, retained)[0]
     media_policy = str(getattr(config, "media_source_policy", "strict"))
     retained_featured = (
         _load_partial_manifest(root, post["id"]).get("featured")
@@ -1500,6 +1513,10 @@ def _model_facing_context(envelope: dict[str, Any]) -> dict[str, Any]:
     resume = envelope.get("partial_resume")
     if resume is not None:
         context["media_only_resume"] = {"game_name": resume["binding"]["game_name"] or None}
+    else:
+        progress_draft = (envelope.get("v1_media_progress") or {}).get("resume_draft")
+        if progress_draft is not None:
+            context["media_only_resume"] = {"game_name": progress_draft.get("game_name") or None}
     requirements = envelope.get("requirements") or {}
     media_stage = requirements.get("media_stage") or {}
     context["requirements"] = {

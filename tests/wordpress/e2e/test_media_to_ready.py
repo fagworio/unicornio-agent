@@ -2017,6 +2017,15 @@ def test_v1_partial_cover_receipt_keeps_verified_legacy_inline(wordpress_e2e_cas
     )
 
 
+def test_v1_partial_subject_default_reuses_four_and_reaches_ready(wordpress_e2e_case, monkeypatch):
+    scenario = "v1_partial_subject_default"
+    _v1_mixed_rework_resume(
+        wordpress_e2e_case, monkeypatch, fixture_prefix=scenario,
+        required=6, retained_inline=4, paragraphs=36, observation=scenario,
+        cover_shadow=True, resume_identity=True,
+    )
+
+
 def test_v1_stale_partial_quota_recomputes_two_of_four_and_reaches_ready(wordpress_e2e_case, monkeypatch):
     _v1_mixed_rework_resume(
         wordpress_e2e_case, monkeypatch, fixture_prefix="v1_stale_partial_quota",
@@ -2027,7 +2036,7 @@ def test_v1_stale_partial_quota_recomputes_two_of_four_and_reaches_ready(wordpre
 
 def _v1_mixed_rework_resume(
     case, monkeypatch, *, fixture_prefix, required, retained_inline, paragraphs, observation,
-    cover_shadow=False, stale_partial_quota=False, padded_revised_seo=False,
+    cover_shadow=False, stale_partial_quota=False, padded_revised_seo=False, resume_identity=False,
 ):
     """Real WP writes and readback; local deterministic image and video evidence."""
     from dataclasses import replace
@@ -2062,6 +2071,10 @@ def _v1_mixed_rework_resume(
         sibling = _automatic_pipeline_editorial()
         _persist_audited_trailer_absence(case.root, first)
         _persist_audited_trailer_absence(case.root, sibling)
+        if resume_identity:
+            first["game_name"] = None
+            first.pop("trailer_unavailable")
+            first.pop("trailer_search_evidence")
         first["cleaned_html"] = "".join(
             f"<p>Em Pharloom, Hollow Knight Silksong apresenta a região {number}, "
             "onde a exploração de corredores verticais exige ferramentas diferentes para atravessar "
@@ -2123,7 +2136,7 @@ def _v1_mixed_rework_resume(
             "mixed-first",
             (first_id, {**first, "media_plan": plan_normal_media_insertions(
                 first["cleaned_html"], [plan(i) for i in range(10, 10 + retained_inline)]
-            ) + [plan(13, True)]}),
+            ) + [plan(16 if resume_identity else 13, True)]}),
             (sibling_id, {**sibling, "media_plan": plan_normal_media_insertions(
                 sibling["cleaned_html"], [plan(17), plan(18)]
             ) + [plan(19, True)]}),
@@ -2162,13 +2175,17 @@ def _v1_mixed_rework_resume(
         due = {"_hermes_next_retry_at": "2000-01-01T00:00:00+00:00"}
         if cover_shadow:
             original_path = case.root / "legacy-retry-original.webp"
-            with Image.open(io.BytesIO(_artwork(13))) as image:
+            with Image.open(io.BytesIO(_artwork(16 if resume_identity else 13))) as image:
                 image.resize((800, 450)).save(original_path, "WEBP")
             original = original_upload(
                 str(original_path), filename=original_path.name, title="Original import", alt_text="Capa original",
             )
+            partial_meta = {**due, "_hermes_state": "partial"}
+            if resume_identity:
+                partial_meta.update(_hermes_media_required=str(required), _hermes_media_completed=str(retained_inline),
+                                    _hermes_media_missing=str(deficit))
             case.client.update_post(first_id, {
-                "featured_media": original["id"], "meta": {**due, "_hermes_state": "partial"},
+                "featured_media": original["id"], "meta": partial_meta,
             })
             wp_first = case.client.get_post(first_id)
             draft = workflow.load_draft(case.root, first_id)
@@ -2192,6 +2209,16 @@ def _v1_mixed_rework_resume(
         }
         prepared = prepare_batch(case.client, config, case.root, [first_id], batch_id="mixed-resume")
         assert prepared["prepared"] == 1, prepared
+        if resume_identity:
+            changed = {**first, "seo": {**first["seo"], "focus_keyword": "Pharloom"}}
+            checkpoint_before = receipt_path.read_bytes()
+            media_before = case.client.get_post(first_id)["meta"]["_hermes_media_completed"]
+            blocked = batch("mixed-subject-changed", (first_id, changed))[0]
+            assert blocked["error_code"] == "partial_resume_subject_changed", blocked
+            assert receipt_path.read_bytes() == checkpoint_before
+            assert case.client.get_post(first_id)["meta"]["_hermes_media_completed"] == media_before
+            assert len(uploads) == uploads_before
+            revised = {**first, "cleaned_html": None, "seo": None}
         request = build_media_resolve_batch_input({
             "batch_id": "mixed-resume",
             "results": [{"post_id": first_id, "status": "ok", "editorial": revised}],
@@ -2206,7 +2233,8 @@ def _v1_mixed_rework_resume(
             assert json.loads(receipt_path.read_text())["required"] == 2  # prepare does not rewrite the checkpoint
         else:
             progress = workflow.verified_v1_media_progress(case.client, config, case.root, case.client.get_post(first_id))
-            _, cover = workflow.place_v1_retained_media(progress, revised, title=first["seo"]["title"], categories=())
+            bound = workflow.bind_v1_media_progress_editorial(progress, revised)
+            _, cover = workflow.place_v1_retained_media(progress, bound, title=first["seo"]["title"], categories=())
             assert cover["media_id"] in retained
         manifests = case.root / "work" / "batches" / "mixed-resume"
         manifest_path = manifests / "media.manifest.json"

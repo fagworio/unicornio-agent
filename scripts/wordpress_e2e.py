@@ -55,9 +55,11 @@ SCENARIOS = (
     "test_v1_three_to_four_ready_then_reconciles_divergent_publish_readback",
     "test_v1_normalizes_only_original_cover_and_reaches_ready",
     "test_v1_partial_cover_receipt_keeps_verified_legacy_inline",
+    "test_v1_partial_subject_default_reuses_four_and_reaches_ready",
     "test_v1_stale_partial_quota_recomputes_two_of_four_and_reaches_ready",
 )
 SCENARIO_OPERATIONS = {
+    "v1_partial_subject_default_reuses_four_and_reaches_ready": ["v1_partial_subject_default"],
     "v1_partial_cover_receipt_keeps_verified_legacy_inline": ["v1_partial_cover_receipt_keeps_verified_legacy_inline"],
     "v1_stale_partial_quota_recomputes_two_of_four_and_reaches_ready": ["v1_stale_partial_quota"],
     "v1_normalizes_only_original_cover_and_reaches_ready": ["v1_original_cover_ready"],
@@ -94,6 +96,8 @@ SCENARIO_OPERATIONS = {
     ],
 }
 POST_FIXTURES = {
+    "v1_partial_subject_default_first": ("pending", False),
+    "v1_partial_subject_default_sibling": ("pending", False),
     "v1_partial_cover_receipt_keeps_verified_legacy_inline_first": ("pending", False),
     "v1_partial_cover_receipt_keeps_verified_legacy_inline_sibling": ("pending", False),
     "v1_stale_partial_quota_first": ("pending", False),

@@ -317,3 +317,81 @@ def test_confirmed_staging_finishes_ready_without_reacquisition(case):
     assert result["status"] == "ready" and result["final_write_reconciled"]
     assert len(client.updated) == 1 and set(client.updated[0][1]) == {"meta"}
     assert not (root / "backups/42/editorial.partial.json").exists()
+
+
+@pytest.fixture
+def partial_with_non_game_subject(case):
+    client, config, root, post, editorial, staged, _ = case
+    post["meta"].update(_hermes_state="partial", _hermes_media_required=6,
+                        _hermes_media_completed=4, _hermes_media_missing=2)
+    body = "<p>Arcadia Prime apresenta o Festival Nebulosa neste fim de semana.</p>" + article()
+    post["content"]["raw"] = body
+    post["title"] = {"raw": "Arcadia Prime apresenta o Festival Nebulosa"}
+    editorial = {
+        **editorial, "cleaned_html": body, "game_name": None,
+        "seo": {**editorial["seo"], "focus_keyword": "Arcadia Prime"},
+    }
+    progress = wf._V1MediaProgress(client, config, root, post, editorial, None)
+    assert progress.record["subject"][0] == "arcadia prime"
+    for media_id in (101, 102, 103, 104):
+        staged(media_id, progress)
+    manifest = {
+        "state": "partial", "kind": "media", "required": 6, "completed": 4, "missing": 2,
+        "accepted_media": progress.record["rows"], "v1_media_progress": progress.record,
+        "resume_binding": wf._v1_partial_binding(post, editorial),
+    }
+    wf._save_draft(root, 42, editorial)
+    wf._save_partial_manifest(root, 42, manifest)
+    return client, config, root, post, editorial
+
+
+def test_partial_media_only_inherits_verified_identity_when_model_omits_seo(partial_with_non_game_subject):
+    from unicornio_editor.batch import _context_for_post, _model_facing_context, resolve_batch_editorial_defaults
+
+    client, config, root, post, editorial = partial_with_non_game_subject
+    context = _context_for_post(
+        post=post, prepared={"cleaned_html": editorial["cleaned_html"]}, batch_id="media-identity",
+        config=config, client=client, root=root,
+    )
+    assert context["images"]["valid"] == 4
+    assert _model_facing_context(context)["media_only_resume"] == {"game_name": None}
+    assert "v1_media_progress" not in _model_facing_context(context)
+    path = root / "work/batches/media-identity/post-42.json"
+    path.parent.mkdir(parents=True)
+    path.write_text(json.dumps(context))
+    omitted = {**editorial, "cleaned_html": None, "seo": None}
+    item = {"post_id": 42, "status": "ok", "editorial": omitted}
+    request = build_media_resolve_batch_input(
+        {"batch_id": "media-identity", "results": [item]}, root,
+    )["posts"][0]
+    assert request["inline_deficit"] == 2
+    assert set(request["existing_media_ids"]) == {101, 102, 103, 104}
+    resolved = resolve_batch_editorial_defaults(client, {"items": [item]}, root=root, config=config)["items"][0]
+    assert set(row["media_id"] for row in resolved["partial_resume"]) == {101, 102, 103, 104}
+    assert resolved["editorial"]["seo"] == editorial["seo"]
+
+
+def test_partial_subject_change_does_not_restart_search_or_overwrite_progress(partial_with_non_game_subject):
+    client, config, root, post, editorial = partial_with_non_game_subject
+    checkpoint = root / "backups/42/editorial.partial.json"
+    draft = checkpoint.with_name("editorial.draft.json")
+    before = checkpoint.read_bytes(), draft.read_bytes()
+    changed = {**editorial, "seo": {**editorial["seo"], "focus_keyword": "Festival Nebulosa"}}
+    assert wf._v1_media_subject(changed)[0] == "festival nebulosa"
+    path = root / "work/batches/media-mismatch/post-42.json"
+    path.parent.mkdir(parents=True)
+    path.write_text(json.dumps({
+        "post_id": 42, "title": wf._post_title(post), "cleaned_html": editorial["cleaned_html"],
+        "featured": {"action": "ok"}, "v1_media_progress": wf.verified_v1_media_progress(client, config, root, post),
+    }))
+    planned = build_media_resolve_batch_input({
+        "batch_id": "media-mismatch",
+        "results": [{"post_id": 42, "status": "ok", "editorial": changed}],
+    }, root)
+    assert planned["posts"] == []
+    assert planned["partial_blocked"][0]["error_code"] == "partial_resume_subject_changed"
+    with pytest.raises(wf.V1PartialResumeError, match="partial_resume_subject_changed"):
+        wf.apply_editorial(client, config, root, 42, changed)
+    assert client.updated == []
+    assert (checkpoint.read_bytes(), draft.read_bytes()) == before
+    assert post["meta"]["_hermes_media_completed"] == 4
