@@ -1,0 +1,167 @@
+import json
+from pathlib import Path
+
+import pytest
+
+from unicornio_editor import v1_cycle_receipt as receipt
+
+
+@pytest.fixture
+def cycle(monkeypatch, tmp_path):
+    monkeypatch.setenv("HERMES_SESSION_ID", "local-fixture-cycle")
+    monkeypatch.setenv("UNICORNIO_RUN_SOURCE", "test")
+    monkeypatch.setattr(receipt, "_checked_out_revision", lambda root: "a" * 40)
+
+    def event(command, result, *, post_ids=(), input_path=None):
+        token = receipt.start_v1_cycle_stage(tmp_path, command, input_post_ids=post_ids, input_path=input_path)
+        assert token
+        receipt.record_v1_cycle_stage(tmp_path, command, token, result)
+
+    def read():
+        files = list((tmp_path / "work").glob("editorial-cycle-*.json"))
+        assert len(files) == 1
+        return json.loads(files[0].read_text())
+
+    return tmp_path, event, read
+
+
+def test_receipt_records_cycle_then_closes_on_explicit_budget_reason(cycle):
+    root, event, read = cycle
+    event("cards", {"cards": [{"id": i, "title": "private-post-title"} for i in range(1, 6)]})
+    event("prepare-batch", {"items": [{"post_id": i, "status": "prepared"} for i in (1, 2)]}, post_ids=[1, 2])
+    event("prepare-batch", {"items": [{"post_id": i, "status": "prepared"} for i in (3, 4)]}, post_ids=[3, 4])
+    output = root / "editorial.output.json"
+    output.write_text(json.dumps({"results": [
+        {"post_id": i, "status": "ok", "editorial": {"cleaned_html": "private-article"}} for i in (1, 2)
+    ]}))
+    event("editorial-generate-batch", {
+        "output": str(output), "media_input": {"posts": [{"post_id": 2, "source": "https://private.invalid"}]},
+    }, post_ids=[1, 2])
+    event("media-resolve-batch", {"posts": [{"post_id": 2}]}, post_ids=[2])
+    event("apply-batch", {"posts": [
+        {"post_id": 1, "status": "ready"},
+        {"post_id": 2, "status": "partial", "next_retry_at": "2026-12-03T21:00:00Z", "detail": "private-detail"},
+    ]}, post_ids=[1, 2])
+    event("cards", {"count": 0, "cards": [], "stop": "private-ledger-description", "error_code": "budget_exhausted"})
+    work = read()
+    assert work["status"] == "open"
+    assert work["terminal_reason"] == "unconfirmed"
+    assert work["stages"][-1]["command_stop_kind"] == "budget"
+    result = receipt.finish_v1_cycle(root, "budget_exhausted")
+    assert result["status"] == "closed"
+    report = read()
+    assert report["terminal_reason"] == "budget_exhausted"
+    assert report["selected_post_ids"] == [1, 2, 3, 4, 5]
+    assert report["prepared_post_ids"] == [1, 2, 3, 4]
+    assert report["generation_input_post_ids"] == [1, 2]
+    assert report["generated_post_ids"] == [1, 2]
+    assert report["media_planned_post_ids"] == [2] == report["media_resolve_post_ids"]
+    assert report["applied_post_ids"] == [1, 2] == report["apply_reported_post_ids"]
+    assert report["ready_post_ids"] == [1]
+    assert report["deferred_post_ids"] == [2]
+    assert report["remaining_post_ids"] == [3, 4, 5]
+    assert report["unreconciled_commands"] == []
+    assert report["single_checkout_source_sha"] == "a" * 40
+    raw = Path(result["receipt"]).read_text()
+    assert "private-" not in raw
+    assert output.name not in raw
+
+
+def test_killed_generation_remains_open_and_is_not_inferred_ready(cycle):
+    root, event, read = cycle
+    event("cards", {"cards": [{"id": 7}]})
+    input_path = root / "editorial.input.json"
+    input_path.write_text('{"posts":[{"post_id":7,"content":"secret"}]}')
+    assert receipt.start_v1_cycle_stage(root, "editorial-generate-batch", input_path=input_path)
+    assert read()["unreconciled_commands"] == ["editorial-generate-batch"]
+    assert read()["remaining_post_ids"] == [7]
+    assert receipt.finish_v1_cycle(root, "complete")["terminal_reason"] == "work_remaining"
+    assert read()["terminal"]["reported_reason"] == "complete"
+    assert read()["generated_post_ids"] == [] == read()["ready_post_ids"]
+
+
+def test_explicit_post_refusal_does_not_count_as_apply_or_leave_sibling(cycle):
+    root, event, read = cycle
+    event("cards", {"cards": [{"id": 1}, {"id": 2}]})
+    event("apply-batch", {"posts": [
+        {"post_id": 1, "status": "preflight_blocked", "error_code": "insufficient_substantive_paragraphs"},
+        {"post_id": 2, "status": "ready", "dry_run": True},
+    ]}, post_ids=[1, 2])
+    report = read()
+    assert report["apply_reported_post_ids"] == [1, 2]
+    assert report["applied_post_ids"] == report["ready_post_ids"] == []
+    assert report["remaining_post_ids"] == [2]
+    assert report["stages"][-1]["post_results"][0]["reason_code"] == "insufficient_substantive_paragraphs"
+    assert receipt.finish_v1_cycle(root, "complete")["terminal_reason"] == "work_remaining"
+
+
+def test_mixed_or_unknown_revisions_are_not_attributed_to_one_commit(cycle, monkeypatch):
+    _, event, read = cycle
+    event("cards", {"cards": [{"id": 1}]})
+    assert read()["single_checkout_source_sha"] == "a" * 40
+    monkeypatch.setattr(receipt, "_checked_out_revision", lambda root: "b" * 40)
+    event("prepare-batch", {"items": [{"post_id": 1, "status": "prepared"}]}, post_ids=[1])
+    monkeypatch.setattr(receipt, "_checked_out_revision", lambda root: None)
+    event("apply", {"post_id": 1, "status": "partial"}, post_ids=[1])
+    assert read()["checkout_source_revisions"] == ["a" * 40, "b" * 40]
+    assert read()["single_checkout_source_sha"] is None
+
+
+def test_without_session_or_storage_no_receipt_or_pipeline_error(tmp_path, monkeypatch):
+    monkeypatch.delenv("HERMES_SESSION_ID", raising=False)
+    assert receipt.start_v1_cycle_stage(tmp_path, "cards") is None
+    assert receipt.finish_v1_cycle(tmp_path, "complete") == {"status": "not_recorded"}
+    assert not (tmp_path / "work").exists()
+    monkeypatch.setenv("HERMES_SESSION_ID", "local-storage-error")
+    monkeypatch.setenv("UNICORNIO_RUN_SOURCE", "test")
+    (tmp_path / "work").write_text("not-a-directory")
+    assert receipt.start_v1_cycle_stage(tmp_path, "cards") is None
+    assert receipt.finish_v1_cycle(tmp_path, "complete") == {"status": "not_recorded"}
+
+
+def test_cli_cards_and_finish_act_on_same_durable_receipt(cycle, monkeypatch, capsys):
+    from unicornio_editor import cli
+    from unicornio_editor.config import Config
+
+    root, _, read = cycle
+    config = Config("wordpress", "https://wp.test", "/wp-json/wp/v2", dry_run=False)
+    monkeypatch.setattr(cli, "load_config", lambda *args, **kwargs: config)
+    monkeypatch.setattr(cli, "WordPressClient", lambda *args, **kwargs: object())
+    monkeypatch.setattr(cli, "_carregar_env_do_projeto", lambda: None)
+    monkeypatch.setattr(cli, "_record_cmd_output", lambda *_: None)
+    monkeypatch.setattr(cli, "build_cards", lambda *args, **kwargs: {
+        "cards": [{"id": 8}], "pending_scan_complete": False, "has_more_pending": True,
+    })
+    assert cli.main(["cards", "--compact", "--root", str(root)]) == 0
+    assert json.loads(capsys.readouterr().out)["cards"][0]["id"] == 8
+    assert read()["remaining_post_ids"] == [8]
+    assert cli.main(["editorial-cycle-finish", "--reason", "deadline_reached", "--root", str(root)]) == 0
+    output = json.loads(capsys.readouterr().out)
+    assert output["terminal_reason"] == "deadline_reached"
+    assert output["remaining_post_ids"] == [8]
+    assert read()["status"] == "closed"
+
+
+def test_git_stamp_requires_actual_clean_tracked_source(tmp_path, monkeypatch):
+    import subprocess
+
+    module = tmp_path / "src" / "unicornio_editor" / "v1_cycle_receipt.py"
+    module.parent.mkdir(parents=True)
+    module.write_text("# fixture source\n")
+    cli = module.parent / "cli.py"
+    cli.write_text("# fixture CLI\n")
+    monkeypatch.setattr(receipt, "__file__", str(module))
+
+    def git(*args):
+        return subprocess.check_output(["git", "-C", str(tmp_path), *args], text=True).strip()
+
+    git("init", "-q")
+    git("add", "src/unicornio_editor/cli.py")
+    git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "fixture")
+    assert receipt._checked_out_revision(tmp_path) is None
+    git("add", "src/unicornio_editor/v1_cycle_receipt.py")
+    git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "receipt")
+    assert receipt._checked_out_revision(tmp_path) == git("rev-parse", "HEAD")
+    cli.write_text("# modified fixture CLI\n")
+    assert receipt._checked_out_revision(tmp_path) is None
+    assert receipt._checked_out_revision(tmp_path.parent) is None

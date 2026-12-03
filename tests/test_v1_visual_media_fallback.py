@@ -643,7 +643,7 @@ def test_generic_featured_ready_requires_actual_wordpress_attachment_bytes(
     editorial = workflow_fixture.editorial_payload()
     editorial["media_plan"] = _generic_editorial(featured=True)["media_plan"]
     if inline_deficit:
-        editorial["cleaned_html"] = "<p>Texto revisado sobre videogame e lançamento.</p>"
+        editorial["cleaned_html"] = ("<p>O estúdio apresentou detalhes sobre o videogame, as plataformas compatíveis e as mudanças confirmadas que chegam ao público.</p>" * 5)
     post = workflow_fixture.WorkflowTests().post()
     post["featured_media"] = 7 if retry_readback else 0
     client = Client(post)

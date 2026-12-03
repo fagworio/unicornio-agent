@@ -241,7 +241,7 @@ class BatchContextTests(unittest.TestCase):
             (batch_dir / "post-7.json").write_text(json.dumps({
                 "post_id": 7,
                 "title": "Pokémon &amp; Bros.",
-                "cleaned_html": "<p>Pokémon &amp; Bros. chega ao console.</p>",
+                "cleaned_html": ("<p>O estúdio apresentou detalhes sobre o videogame, as plataformas compatíveis e as mudanças confirmadas que chegam ao público.</p>" * 5),
                 "featured": {"action": "provide"},
             }), encoding="utf-8")
             editorial = {
@@ -303,10 +303,11 @@ class BatchContextTests(unittest.TestCase):
             batch_dir.mkdir(parents=True)
             title = "The Game Awards 2026: como votar no Players’ Voice"
             body = (
-                "<p>A primeira rodada da votação popular tem 30 indicados.</p>"
-                "<h2>Como votar</h2><p>Entre na sua conta para selecionar até dez jogos.</p>"
+                "<p>A primeira rodada da votação popular tem trinta indicados e segue regras próprias para a participação do público.</p>"
+                "<h2>Como votar</h2><p>Entre na sua conta para selecionar até dez jogos entre os concorrentes apresentados no site oficial.</p>"
                 "<p>Hades II e Arc Raiders estão entre os indicados.</p>"
                 "<h2>Como funcionam as rodadas</h2><p>Acesse a página oficial para enviar o voto.</p>"
+                "<p>O guia explica o processo para o público localizar os botões e verificar a lista atualizada.</p>"
             )
             (batch_dir / "post-9.json").write_text(json.dumps({
                 "post_id": 9, "title": title, "cleaned_html": body,
@@ -511,7 +512,7 @@ class BatchContextTests(unittest.TestCase):
             prepared = {
                 "post_id": 1,
                 "title": "Post comum sobre videogames",
-                "cleaned_html": "<p>Texto original sobre videogames.</p>",
+                "cleaned_html": ("<p>O estúdio apresentou detalhes sobre o videogame, as plataformas compatíveis e as mudanças confirmadas que chegam ao público.</p>" * 5),
                 "entities": ["videogames"],
                 "featured": {"action": "provide", "valid": False},
             }
@@ -544,7 +545,7 @@ class BatchContextTests(unittest.TestCase):
             batch_id = "batch-long-media-count"
             batch_dir = root / "work" / "batches" / batch_id
             batch_dir.mkdir(parents=True)
-            long_html = "<p>" + "videogame " * 1100 + "</p>"
+            long_html = ("<p>" + "videogame " * 62 + "</p>") * 18
             (batch_dir / "post-1.json").write_text(json.dumps({
                 "post_id": 1,
                 "title": "Post longo sobre videogames",
@@ -1598,7 +1599,7 @@ class BatchContextTests(unittest.TestCase):
                     self.assertEqual(len(audit["splits"]), 2)
                     self.assertEqual(item["media_layout_source_signature"], item["fresh_layout_source_signature"])
 
-    def test_media_manifest_still_rejects_other_unsafe_layout_errors(self):
+    def test_media_manifest_isolates_insufficient_substantive_lead(self):
         batch = {
             "batch_id": "invalid-layout",
             "items": [
@@ -1626,9 +1627,14 @@ class BatchContextTests(unittest.TestCase):
                 }],
             }))
 
-            with self.assertRaisesRegex(BatchError, "two substantive paragraphs") as caught:
-                merge_media_manifest_into_editorial(batch, manifest)
-        self.assertEqual(caught.exception.__cause__.code, "insufficient_substantive_paragraphs")
+            merged, report = merge_media_manifest_into_editorial(batch, manifest)
+            blocked, sibling = merged["items"]
+            assert blocked["media_assembly_error"]["error_code"] == "insufficient_substantive_paragraphs"
+            assert "two substantive paragraphs" in blocked["media_assembly_error"]["reason"]
+            assert len(blocked["media_assembly_error"]["layout_signature"]) == 64
+            assert report["layout_blocked"][0]["post_id"] == 1
+            assert sibling == batch["items"][1]
+            assert report["unchanged"] == 1
 
     def test_inline_only_media_manifest_never_promotes_first_inline_to_featured(self):
         with tempfile.TemporaryDirectory() as directory:

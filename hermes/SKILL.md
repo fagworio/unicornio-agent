@@ -111,6 +111,16 @@ migração administrativa explícita somente quando houver evidência segura.
    rodada. Não reexecute post recusado na mesma sessão nem aumente o orçamento.
 <!-- v1-queue-continuation:end -->
 
+<!-- v1-cycle-receipt:start -->
+Ao encerrar a **sessão inteira** (não após cada microlote), registre o motivo com
+`unicornio-editor editorial-cycle-finish --reason MOTIVO --root .`. Use
+`complete`, `budget_exhausted`, `deadline_reached`, `provider_backoff`,
+`global_failure` ou `work_remaining` conforme o que realmente aconteceu.
+Sem esse encerramento, as etapas já observadas permanecem no recibo local como
+sessão aberta; saída zero de um comando não prova conclusão da sessão. O
+recibo não substitui o manifesto READY nem autoriza alterações no WordPress.
+<!-- v1-cycle-receipt:end -->
+
 ### Bloqueios individuais de lock em batches
 
 - `lock_blocked` significa bloqueio individual, não falha global da fila.

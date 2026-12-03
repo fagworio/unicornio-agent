@@ -70,6 +70,9 @@ from .media.text import sanitize_title
 from .pipeline_v2.model import MEDIA_CANDIDATE_REPLACEMENT_RESERVE
 from .session_budget import SessionBudgetError
 from .wordpress import WordPressClient, WordPressError
+from .v1_cycle_receipt import (
+    V1_CYCLE_FINISH_REASONS, finish_v1_cycle, record_v1_cycle_stage, start_v1_cycle_stage,
+)
 
 
 def _json_default(value: Any) -> Any:
@@ -415,6 +418,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     canary_parser.add_argument("post_ids", nargs=2, type=int, help="exatamente dois posts pending")
     canary_parser.add_argument("--root", type=Path, default=Path("."))
+
+    v1_cycle_finish = subparsers.add_parser(
+        "editorial-cycle-finish", help="fecha o recibo local da sessão V1, sem alterar WordPress",
+    )
+    v1_cycle_finish.add_argument("--root", type=Path, default=Path("."))
+    v1_cycle_finish.add_argument("--reason", required=True, choices=sorted(V1_CYCLE_FINISH_REASONS))
 
     cards_parser = subparsers.add_parser(
         "cards",
@@ -1079,6 +1088,8 @@ def _compact_cards(report: dict) -> dict:
         "cards_selection_featured_lookups": report.get("cards_selection_featured_lookups"),
         "pending_scan_complete": report.get("pending_scan_complete"),
         "has_more_pending": report.get("has_more_pending"),
+        **({"v1_deferral_blocked_ids": report["v1_deferral_blocked_ids"]}
+           if report.get("v1_deferral_blocked_ids") else {}),
     }
 
 
@@ -1299,6 +1310,67 @@ def preflight_apply_candidate(
     return True, ""
 
 
+def _defer_v1_layout_failure(
+    client: WordPressClient, config: Any, root: Path, batch_id: str,
+    post_id: int, error: dict[str, Any],
+) -> dict[str, Any]:
+    """Defer an unchanged structural refusal without spending an apply slot."""
+    from .batch import V1_LAYOUT_BLOCK_CODES
+    from .eligibility import resolve_post_eligibility
+    from .retry_policy import V1DeferralCorruptError, record_v1_deferral, v1_deferral
+
+    layout_signature = error.get("layout_signature")
+    if (
+        error.get("error_code") not in V1_LAYOUT_BLOCK_CODES
+        or not isinstance(layout_signature, str)
+        or re.fullmatch(r"[a-f0-9]{64}", layout_signature) is None
+    ):
+        return {}
+    context_path = batch_directory(root, batch_id) / f"post-{post_id}.json"
+    latest_path = root / "backups" / str(post_id) / "prepared.json"
+    try:
+        context_path.stat()
+    except FileNotFoundError:
+        return {}
+    try:
+        with _acquire_post_lock(root, config, post_id) as lock:
+            try:
+                context = json.loads(context_path.read_text(encoding="utf-8"))
+                latest = json.loads(latest_path.read_text(encoding="utf-8"))
+            except FileNotFoundError:
+                return {}
+            if not isinstance(context, dict) or not isinstance(latest, dict):
+                raise WorkflowError(f"invalid batch context for layout refusal on post {post_id}")
+            if (context.get("post_id") != post_id or latest.get("post_id") != post_id
+                    or latest.get("queue_batch_id") != batch_id):
+                return {"stale": True}
+            current = client.get_post(post_id)
+            if not isinstance(current, dict) or current.get("id") != post_id:
+                raise WordPressError(f"WordPress returned invalid details for post {post_id}",
+                                     error_code="wordpress_integrity")
+            eligibility = resolve_post_eligibility(current, root)
+            signature = _post_write_guard_signature(current)
+            if (
+                current.get("status") != "pending" or not eligibility.eligible_for_v1
+                or eligibility.is_v2 or not current.get("modified_gmt")
+                or context.get("queue_source_signature") != signature
+            ):
+                return {"stale": True}
+            load_epoch_protection(root).assert_writable(post_id, effect="v1_queue_deferral")
+            lock.assert_owned()
+            try:
+                row = v1_deferral(root, current, digest=lambda _post: signature) or record_v1_deferral(
+                    root, current, batch_id=batch_id, signature=signature,
+                    reason_code=error["error_code"], delay_minutes=min(30, config.rework_cooldown_minutes),
+                    structure_signature=layout_signature,
+                )
+            except V1DeferralCorruptError:
+                return {"deferral_error_code": "invalid_v1_deferral"}
+            return {"not_before": row["not_before"], "deferral_reason": row["reason_code"]}
+    except PostLockContention:
+        return {"deferral_error_code": "post_lock_blocked"}
+
+
 def _apply_editorial_batch(
     client: WordPressClient,
     config: Any,
@@ -1317,7 +1389,9 @@ def _apply_editorial_batch(
     """
     from . import session_budget
     from .eligibility import resolve_post_eligibility
-    from .retry_policy import editorial_backoff_status, record_v1_deferral, v1_deferral
+    from .retry_policy import (
+        V1DeferralStorageError, editorial_backoff_status, record_v1_deferral, v1_deferral,
+    )
 
     apply_dry_run = dry_run or config.dry_run
     lock_skips = session_budget.skipped_locked_posts(root, config)
@@ -1516,7 +1590,7 @@ def _apply_editorial_batch(
                                 else:
                                     outcome["action"] = "respeite o cooldown global do provedor editorial"
                             outcomes.append(outcome)
-                except session_budget.SessionBudgetError:
+                except (session_budget.SessionBudgetError, V1DeferralStorageError):
                     raise
                 except WordPressError as exc:
                     if wordpress_read_stops_batch(client, exc):
@@ -1572,14 +1646,26 @@ def _apply_editorial_batch(
                     continue
             media_assembly_error = item.get("media_assembly_error")
             if media_assembly_error:
-                # Detected before apply: do not acquire a post lock, reserve
-                # a session slot, upload media, or write this post.
+                # Only the bounded local deferral may take the established lock.
+                deferred = {}
+                if not apply_dry_run:
+                    try:
+                        deferred = _defer_v1_layout_failure(
+                            client, config, root, batch_id, post_id, media_assembly_error,
+                        )
+                    except WordPressError as exc:
+                        if wordpress_read_stops_batch(client, exc):
+                            stopped = exc.error_code or "wordpress_preflight_failed"
+                            remaining = [int(row["post_id"]) for row in batch["items"][index:]]
+                            break
+                        deferred = {"deferral_error_code": exc.error_code or "wordpress_post_read_failed"}
                 outcomes.append({
                     "post_id": post_id,
                     "status": "preflight_blocked",
                     "wordpress_changed": False,
                     "error_code": media_assembly_error["error_code"],
                     "reason": media_assembly_error["reason"],
+                    **deferred,
                     **({
                         "action_code": "verify_partial_resume",
                         "action": "verifique o rascunho e os anexos retidos; não recrie nem apague automaticamente",
@@ -4000,6 +4086,33 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.command is None:
         build_parser().print_help()
         return 0
+    if args.command == "editorial-cycle-finish":
+        result = finish_v1_cycle(args.root, args.reason)
+        print(json.dumps(result, ensure_ascii=False))
+        return 0
+    cycle_root = getattr(args, "root", Path("."))
+    cycle_ids = getattr(args, "post_ids", None) or ((args.post_id,) if args.command == "apply" else ())
+    cycle_input = (
+        getattr(args, "input_file", None) if args.command == "editorial-generate-batch"
+        else getattr(args, "batch_file", None) if args.command in {"apply-batch", "media-resolve-batch"}
+        else None
+    )
+    cycle_attempt = start_v1_cycle_stage(
+        cycle_root, args.command, input_post_ids=cycle_ids, input_path=cycle_input,
+    )
+
+    def cycle_result(result: dict | None = None, *, error_kind: str | None = None) -> None:
+        nonlocal cycle_attempt
+        if cycle_attempt is None:
+            return
+        output = (result or {}).get("output") if args.command == "editorial-generate-batch" else None
+        record_v1_cycle_stage(
+            cycle_root, args.command, cycle_attempt, result or {}, error_kind=error_kind,
+            input_post_ids=cycle_ids, input_path=cycle_input,
+            output_path=Path(output) if isinstance(output, (str, Path)) and output else None,
+        )
+        cycle_attempt = None
+
     try:
         # The capability diagnostic is read-only and must see the same project
         # environment as the operational commands, but it deliberately does
@@ -4739,6 +4852,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     os.environ["UNICORNIO_BATCH_STAGE"] = previous_stage
         elif args.command == "apply-batch":
             batch = load_editorial_batch(args.batch_file)
+            cycle_ids = [row["post_id"] for row in batch["items"]]
             batch = resolve_batch_editorial_defaults(client, batch, root=args.root, config=config)
             media_manifest = getattr(args, "media_manifest", None)
             if media_manifest is None:
@@ -5574,6 +5688,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 result["items"] = items
         elif args.command == "media-resolve-batch":
             batch = load_media_resolve_batch(args.batch_file)
+            cycle_ids = [row["post_id"] for row in batch["posts"]]
             previous_batch = os.environ.get("UNICORNIO_BATCH_ID")
             previous_stage = os.environ.get("UNICORNIO_BATCH_STAGE")
             os.environ["UNICORNIO_BATCH_ID"] = batch["batch_id"]
@@ -5869,6 +5984,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     _write_audit(audit, result)
                     result = _compact_apply(result)
                 result.setdefault("session", session_budget.status(args.root, config))
+        cycle_result(result)
         _record_cmd_output(args, result)
         print(json.dumps(result, ensure_ascii=False, indent=2, default=_json_default))
         if args.command == "editorial-generate-batch" and batch_id:
@@ -5881,6 +5997,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 75
         return 0
     except BatchAlreadyInitializedError as exc:
+        cycle_result(error_kind="error")
         print(
             json.dumps({
                 "error": str(exc),
@@ -5894,6 +6011,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         return 2
     except SessionBudgetError as exc:
+        cycle_result(error_kind="budget")
         payload = {"error": str(exc), "error_code": exc.error_code}
         wait_ms = getattr(exc, "wait_ms", None)
         if wait_ms is not None:
@@ -5901,6 +6019,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(json.dumps(payload, ensure_ascii=False), file=sys.stderr)
         return 2
     except CardsSelectionTimeout as exc:
+        cycle_result(error_kind="timeout")
         print(
             json.dumps(
                 {
@@ -5916,6 +6035,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         return 2
     except WordPressError as exc:
+        cycle_result(error_kind="provider" if exc.status_code == 429 else "global")
         print(
             json.dumps(
                 {
@@ -5930,6 +6050,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         return 2
     except WorkflowError as exc:
+        cycle_result(error_kind="error" if is_post_lock_blocked(exc) else "global")
         payload = {"error": str(exc)}
         if is_post_lock_blocked(exc):
             payload["error_code"] = "post_lock_blocked"
@@ -5938,6 +6059,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(json.dumps(payload, ensure_ascii=False), file=sys.stderr)
         return 2
     except (ConfigError, EditorialProviderError, OSError, ValueError) as exc:
+        if isinstance(exc, EditorialProviderError) and exc.failure_class == "timeout":
+            cycle_result(error_kind="timeout")
+        else:
+            cycle_result(error_kind="provider" if isinstance(exc, EditorialProviderError) else "global")
         # Erros operacionais devem chegar em JSON curto, sem traceback Python no
         # contexto do agente; o operador precisa do motivo, nao da stack inteira.
         payload = {"error": str(exc)}

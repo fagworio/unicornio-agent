@@ -18,6 +18,7 @@ MAX_RETRY_AFTER_SECONDS = 7 * 24 * 60 * 60
 DEFAULT_EDITORIAL_RETRY_SECONDS = 5 * 60
 EDITORIAL_BACKOFF_FILENAME = "editorial-provider-backoff.json"
 _BATCH_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,95}$")
+_V1_STRUCTURE_SIGNATURE_RE = re.compile(r"[0-9a-f]{64}")
 
 
 def parse_retry_after_seconds(
@@ -328,37 +329,87 @@ def _v1_defer_path(root: Path, post_id: int) -> Path:
     return root / "backups" / str(post_id) / "editorial.defer.json"
 
 
+class V1DeferralCorruptError(ValueError):
+    """The local receipt for one post is malformed; do not retry that post."""
+
+    error_code = "invalid_v1_deferral"
+
+    def __init__(self, post_id: int) -> None:
+        super().__init__(f"invalid V1 deferred retry for post {post_id}")
+
+
+class V1DeferralStorageError(OSError):
+    """Receipt could not be read; do not assume the failure only affects one post."""
+
+
 def _read_v1_defer(root: Path, post_id: int) -> dict[str, Any]:
     try:
         row = json.loads(_v1_defer_path(root, post_id).read_text(encoding="utf-8"))
     except FileNotFoundError:
         return {}
-    if not isinstance(row, dict) or row.get("post_id") != post_id:
-        raise ValueError(f"invalid V1 deferred retry for post {post_id}")
+    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+        raise V1DeferralCorruptError(post_id) from exc
+    except OSError as exc:
+        raise V1DeferralStorageError(f"cannot read V1 deferred retry for post {post_id}") from exc
+    if (
+        not isinstance(row, dict)
+        or type(row.get("post_id")) is not int
+        or row["post_id"] != post_id
+        or not isinstance(row.get("modified_gmt"), str)
+        or (
+            "structure_signature" in row
+            and (
+                not isinstance(row["structure_signature"], str)
+                or not _V1_STRUCTURE_SIGNATURE_RE.fullmatch(row["structure_signature"])
+            )
+        )
+        or any(
+            not isinstance(row.get(key), str) or not row[key].strip()
+            for key in ("batch_id", "signature", "reason_code")
+        )
+    ):
+        raise V1DeferralCorruptError(post_id)
     try:
         marked = datetime.fromisoformat(row["recorded_at"])
         until = datetime.fromisoformat(row["not_before"])
         delay = (until - marked).total_seconds()
     except (TypeError, ValueError, KeyError) as exc:
-        raise ValueError(f"invalid V1 deferred retry for post {post_id}") from exc
+        raise V1DeferralCorruptError(post_id) from exc
     if (
         marked.tzinfo is None or until.tzinfo is None or not 0 < delay <= 720 * 60
         or marked > datetime.now(timezone.utc) + timedelta(minutes=5)
     ):
-        raise ValueError(f"invalid V1 deferred retry boundary for post {post_id}")
+        raise V1DeferralCorruptError(post_id)
     return row
 
 
+def _newer_v1_preparation(root: Path, post_id: int, batch_id: str) -> bool:
+    """Only a valid latest preparation is evidence that a layout was superseded."""
+    try:
+        latest = json.loads((_v1_defer_path(root, post_id).parent / "prepared.json").read_text(encoding="utf-8"))
+    except (FileNotFoundError, json.JSONDecodeError, UnicodeDecodeError):
+        return False
+    except OSError as exc:
+        raise V1DeferralStorageError(f"cannot read V1 preparation for post {post_id}") from exc
+    if not isinstance(latest, dict) or type(latest.get("post_id")) is not int or latest["post_id"] != post_id:
+        return False
+    latest_batch = latest.get("queue_batch_id")
+    return isinstance(latest_batch, str) and bool(_BATCH_ID_RE.fullmatch(latest_batch)) and latest_batch != batch_id
+
+
 def potential_v1_deferral(root: Path, post: dict[str, Any], *, now: datetime | None = None) -> dict[str, Any]:
-    """A cheap revision hint for discovery; never veto an unhydrated card."""
+    """A revision hint for discovery; only a corrupt receipt vetoes the ID."""
     revision = post.get("modified_gmt")
-    if not isinstance(revision, str) or not revision.strip():
-        return {}
-    row = _read_v1_defer(root, int(post["id"]))
-    if not row or revision != row.get("modified_gmt"):
+    post_id = int(post["id"])
+    row = _read_v1_defer(root, post_id)
+    if not row or not isinstance(revision, str) or not revision.strip() or revision != row["modified_gmt"]:
         return {}
     until = datetime.fromisoformat(row["not_before"])
-    return row if until > (now or datetime.now(timezone.utc)) else {}
+    if until <= (now or datetime.now(timezone.utc)):
+        return {}
+    if row.get("structure_signature") and _newer_v1_preparation(root, post_id, row["batch_id"]):
+        return {}
+    return row
 
 
 def v1_deferral(
@@ -371,12 +422,18 @@ def v1_deferral(
 
 def record_v1_deferral(
     root: Path, post: dict[str, Any], *, batch_id: str, signature: str, reason_code: str,
-    delay_minutes: int, now: datetime | None = None,
+    delay_minutes: int, now: datetime | None = None, structure_signature: str | None = None,
 ) -> dict[str, Any]:
     """The caller must hold this post's established lock and verify its revision."""
     post_id = int(post["id"])
+    if structure_signature is not None and (
+        not isinstance(structure_signature, str) or not _V1_STRUCTURE_SIGNATURE_RE.fullmatch(structure_signature)
+    ):
+        raise ValueError("structure_signature must be a SHA-256 hex digest")
     previous = _read_v1_defer(root, post_id)
-    if (previous.get("batch_id"), previous.get("signature")) == (batch_id, signature):
+    if (
+        previous.get("batch_id"), previous.get("signature"), previous.get("structure_signature"),
+    ) == (batch_id, signature, structure_signature):
         return previous
     recorded = now or datetime.now(timezone.utc)
     available = recorded + timedelta(minutes=max(1, min(720, delay_minutes)))
@@ -386,6 +443,8 @@ def record_v1_deferral(
         "recorded_at": recorded.isoformat(timespec="seconds"),
         "not_before": available.isoformat(timespec="seconds"),
     }
+    if structure_signature is not None:
+        row["structure_signature"] = structure_signature
     path = _v1_defer_path(root, post_id)
     _atomic_write_json(path, row)
     if _read_v1_defer(root, post_id) != row:

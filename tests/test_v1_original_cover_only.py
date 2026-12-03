@@ -134,7 +134,7 @@ def test_media_batch_requests_only_inline(tmp_path, action):
     directory = batch_directory(tmp_path, batch_id)
     directory.mkdir(parents=True)
     payload = fixture.editorial_payload()
-    payload["cleaned_html"] = "<p>Texto sobre videogame e lançamento.</p>" * 12
+    payload["cleaned_html"] = ("<p>O estúdio apresentou detalhes sobre o videogame, as plataformas compatíveis e as mudanças confirmadas que chegam ao público.</p>" * 5)
     context = {"post_id": 42, "title": payload["seo"]["title"], "cleaned_html": payload["cleaned_html"],
                "featured": {"action": action}}
     (directory / "post-42.json").write_text(json.dumps(context), encoding="utf-8")

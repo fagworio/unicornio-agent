@@ -545,6 +545,89 @@ def test_v1_listicle_targets_manifest_apply_and_checklist_reach_ready(wordpress_
         })
 
 
+def test_v1_layout_preflight_blocks_bad_lead_and_sibling_reaches_ready(wordpress_e2e_case, monkeypatch):
+    from unicornio_editor.manifest import manifest_matches, parse_manifest
+
+    case = wordpress_e2e_case
+    bad_id = case.post_id("v1_layout_blocked")
+    sibling_id = case.post_id("v1_layout_ready")
+    with ControlledSource() as source:
+        source_url = f"{source.base_url}/article"
+        ready = _automatic_pipeline_editorial()
+        short = "<p>O estúdio apresentou detalhes confirmados sobre as plataformas e a nova aventura.</p>"
+        blocked = {**ready, "cleaned_html": short}
+        for post_id, title in [(bad_id, "Notícia de teste com abertura curta"), (sibling_id, ready["seo"]["title"])]:
+            case.client.update_post(post_id, {
+                "title": title, "content": {"raw": short}, "featured_media": 0,
+                "meta": {"original_link": source_url, "_hermes_state": "new"},
+            })
+        blocked_before = case.client.get_post(bad_id)
+        config = _automatic_pipeline_config(case, source, sibling_id)
+        batch_id = "v1-layout-precheck-real-rest"
+        monkeypatch.setenv("HERMES_SESSION_ID", batch_id)
+        prepared = prepare_batch(case.client, config, case.root, [bad_id, sibling_id], batch_id=batch_id)
+        assert prepared["prepared"] == 2, prepared
+
+        _persist_audited_trailer_absence(case.root, ready)
+        blocked.update(
+            trailer_unavailable=ready["trailer_unavailable"],
+            trailer_search_evidence=ready["trailer_search_evidence"],
+        )
+        generated = {"batch_id": batch_id, "results": [
+            {"post_id": bad_id, "status": "ok", "editorial": blocked},
+            {"post_id": sibling_id, "status": "ok", "editorial": ready},
+        ]}
+        media = build_media_resolve_batch_input(generated, case.root)
+        assert [row["post_id"] for row in media["blocked_posts"]] == [bad_id]
+        assert media["blocked_posts"][0]["error_code"] == "insufficient_substantive_paragraphs"
+        requests = load_media_resolve_batch(media["path"])["posts"]
+        assert [row["post_id"] for row in requests] == [sibling_id]
+        assert requests[0]["needed"] == 3
+
+        discovered = discover_article_source_candidates(
+            source_url, subject="Hollow Knight Silksong", limit=8, stats={},
+            url_policy="off", root=case.root,
+        )
+        assert len(discovered) == 3, discovered
+        assert all(row.get("source_verified") is True for row in discovered)
+        candidates = sorted(discovered, key=lambda row: "key-art" not in row["direct_image_url"])
+        manifest = Path(media["path"]).with_name("media.manifest.json")
+        manifest.write_text(json.dumps({
+            "batch_id": batch_id, "posts": [{
+                **requests[0], "candidates": [{**row, "verdict": "deterministic_match"} for row in candidates],
+            }],
+        }))
+        output = manifest.with_name("editorial.output.json")
+        output.write_text(json.dumps(generated))
+        batch = resolve_batch_editorial_defaults(case.client, load_editorial_batch(output), root=case.root, config=config)
+        assert batch["items"][0]["media_assembly_error"]["layout_signature"] == media["blocked_posts"][0]["layout_signature"]
+        batch, assembly = merge_media_manifest_into_editorial(batch, manifest)
+        assert assembly["assembled"] == 1, assembly
+        applied = _apply_editorial_batch(case.client, config, case.root, batch, dry_run=False, compact=False)
+        bad_result, good_result = applied["posts"]
+        assert bad_result["status"] == "preflight_blocked", bad_result
+        assert bad_result["error_code"] == "insufficient_substantive_paragraphs"
+        assert good_result["status"] == "ready", good_result
+        assert applied["session"]["posts_touched"] == [sibling_id]
+
+        unchanged = case.client.get_post(bad_id)
+        assert _snapshot(unchanged) == _snapshot(blocked_before)
+        assert unchanged["meta"] == blocked_before["meta"]
+        post = case.client.get_post(sibling_id)
+        ready_manifest = parse_manifest(post["meta"]["_hermes_ready_manifest"])
+        assert ready_manifest and manifest_matches(
+            post, ready_manifest, post["meta"]["_hermes_ready_hash"], policy_version=config.policy_version,
+        )
+        assert post["status"] == "pending" and post["meta"]["_hermes_state"] == "ready"
+        assert post["content"]["raw"].count("<img") == 2
+        case.observations.append({
+            "scenario": "v1_layout_precheck",
+            "blocked_post_id": bad_id, "blocked_error": bad_result["error_code"],
+            "blocked_wp_unchanged": True, "resolver_post_ids": [sibling_id],
+            "ready_post_id": sibling_id, "ready_readback": True,
+        })
+
+
 def test_credit_only_media_manifest_to_ready_and_idempotent(wordpress_e2e_case, monkeypatch, capsys):
     from dataclasses import replace
 

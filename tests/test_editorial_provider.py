@@ -730,7 +730,7 @@ class EditorialProviderTests(unittest.TestCase):
             (batch_dir / "post-1.json").write_text(json.dumps({
                 "post_id": 1,
                 "title": "Post comum sobre videogames",
-                "cleaned_html": "<p>Texto original sobre videogames.</p>",
+                "cleaned_html": ("<p>O estúdio apresentou detalhes sobre o videogame, as plataformas compatíveis e as mudanças confirmadas que chegam ao público.</p>" * 5),
                 "entities": ["videogames"],
                 "featured": {"action": "provide", "valid": False},
             }), encoding="utf-8")

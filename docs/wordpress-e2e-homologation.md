@@ -47,6 +47,12 @@ Os testes usam WordPressClient e WordPressWriterV2 reais sobre REST autenticada.
     quatro, preserva dois anexos, busca e envia somente dois novos e confirma
     manifesto READY via REST; reaplicar não repete busca, Vision ou upload.
 
+27. Retomada V1 de quatro imagens já verificadas com busca e upload só das duas
+    faltantes, READY confirmado por REST; conflito de identidade não altera o checkpoint.
+28. Dois artigos V1 são preparados; o HTML gerado sem abertura substantiva é
+    bloqueado antes de pedir mídia e não muda no WordPress. O irmão corrigido
+    entra no resolver e chega a READY com duas imagens e manifesto lido por REST.
+
 O relatório registra snapshots do WordPress antes/depois, eventos REST sanitizados, resumo dos journals, linhas relevantes do Registry, SHA completo, tree SHA, versão do WordPress, PHP, WP-CLI, imagens e resultado da suíte completa. Não inclui Application Password, senha do administrador ou credenciais do banco.
 
 ## Homologação e artefato

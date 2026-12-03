@@ -7373,7 +7373,7 @@ def build_queue_report(
     estável que o monitor hasheia (token economy: sem LLM no idle).
     """
     from .content_quality import word_count
-    from .retry_policy import v1_deferral
+    from .retry_policy import V1DeferralCorruptError, v1_deferral
 
     cutoff = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=recent_days)
     # A fila editorial não pode parar na primeira página: um backlog com mais
@@ -7426,6 +7426,7 @@ def build_queue_report(
     uncertain_ids: list[int] = []
     uncertain_second_pass_ids: list[int] = []
     skipped_ids: list[int] = []
+    invalid_deferral_ids: set[int] = set()
     epoch = load_epoch_protection(root)
     for post in posts:
         post_id = post.get("id")
@@ -7448,14 +7449,19 @@ def build_queue_report(
         # Elegibilidade usa o estado RESOLVIDO (legado incluido): blocked sem
         # next_retry_at (ou com ele vencido) volta a agenda do monitor.
         effective_state = {**state_info, "state": state}
-        deferred = (
-            v1_deferral(root, post, digest=_post_write_guard_signature)
-            if not eligibility.is_v2 and eligibility.eligible_for_v1 else {}
-        )
+        deferred: dict[str, Any] = {}
+        deferral_error = None
+        if not eligibility.is_v2 and eligibility.eligible_for_v1:
+            try:
+                deferred = v1_deferral(root, post, digest=_post_write_guard_signature)
+            except V1DeferralCorruptError as exc:
+                deferral_error = exc.error_code
+                invalid_deferral_ids.add(post_id)
         epoch_blocked = not eligibility.is_v2 and epoch.is_protected(post_id)
+        v1_wait = bool(deferred or deferral_error or epoch_blocked)
         if state == STATE_UNCERTAIN:
             uncertain_ids.append(post_id)
-            if not deferred and not epoch_blocked and uncertain_second_pass_eligible(post):
+            if not v1_wait and uncertain_second_pass_eligible(post):
                 uncertain_second_pass_ids.append(post_id)
         elif state in {STATE_AWAITING_HUMAN, "human_required"} or post.get("_wp_awaiting_human"):
             awaiting_human_ids.append(post_id)
@@ -7465,20 +7471,20 @@ def build_queue_report(
             ready_ids.append(post_id)
         elif state == STATE_BLOCKED:
             blocked_ids.append(post_id)
-            if not deferred and not epoch_blocked and retry_eligible(effective_state):
+            if not v1_wait and retry_eligible(effective_state):
                 eligible_rework.append(post_id)
             if _is_recent(post, cutoff):
                 recent_blocked.append(post_id)
         elif state == STATE_PARTIAL:
             partial_ids.append(post_id)
-            if not deferred and not epoch_blocked and retry_eligible(effective_state):
+            if not v1_wait and retry_eligible(effective_state):
                 eligible_rework.append(post_id)
         else:  # NEW / PROCESSING / V2 pending / desconhecido
-            if not eligibility.is_v2 and not deferred and not epoch_blocked:
+            if not eligibility.is_v2 and not v1_wait:
                 unprocessed.append(post_id)
             if eligibility.is_v2 and state == "pending" and eligibility.cooldown_expired:
                 v2_eligible.append(post_id)
-            if not eligibility.is_v2 and not deferred and not epoch_blocked and _is_recent(post, cutoff):
+            if not eligibility.is_v2 and not v1_wait and _is_recent(post, cutoff):
                 recent_unprocessed.append(post_id)
         title = (post.get("title") or {}).get("raw") or (post.get("title") or {}).get("rendered")
         rows.append(
@@ -7489,7 +7495,7 @@ def build_queue_report(
                 "word_count": word_count((post.get("content") or {}).get("rendered") or ""),
                 "state": state,
                 "state_source": eligibility.source,
-                "eligibility_reason": eligibility.reason,
+                "eligibility_reason": deferral_error or eligibility.reason,
                 "attempts": state_info["attempts"],
                 "next_retry_at": deferred.get("not_before") or state_info["next_retry_at"],
                 "last_error": state_info["last_error"][:160],
@@ -7508,7 +7514,7 @@ def build_queue_report(
                 "no_progress": v2_state.retry.no_progress if v2_state is not None else state_info.get("no_progress_attempts", 0),
                 "eligible": (
                     eligibility.cooldown_expired and state == "pending"
-                    if eligibility.is_v2 else eligibility.eligible_for_v1 and not bool(deferred) and not epoch_blocked
+                    if eligibility.is_v2 else eligibility.eligible_for_v1 and not v1_wait
                 ),
                 "media": (
                     {
@@ -7536,6 +7542,7 @@ def build_queue_report(
         uncertain_retry_ids = [
             row["id"] for row in rows
             if row.get("state") == STATE_UNCERTAIN
+            and row["id"] not in invalid_deferral_ids
             and int(row.get("attempts") or 0) <= 1
             and cooldown_expired(row.get("next_retry_at") or "")
         ]
@@ -7563,6 +7570,7 @@ def build_queue_report(
         "blocked_ids": blocked_ids,
         "partial_ids": partial_ids,
         "recent_blocked_ids": recent_blocked,
+        "v1_deferral_blocked_ids": sorted(invalid_deferral_ids),
         "eligible_rework_ids": eligible_rework,
         "v2_eligible_ids": v2_eligible,
         "ready_ids": ready_ids,
@@ -7638,8 +7646,8 @@ def build_cards(
     """
     from . import session_budget
     from .retry_policy import (
-        V1_CARDS_MAX_REST_PAGE, checkpoint_v1_cards_scan, potential_v1_deferral,
-        v1_cards_scan_cursor, v1_deferral, v1_lane, v1_rotation,
+        V1_CARDS_MAX_REST_PAGE, V1DeferralCorruptError, checkpoint_v1_cards_scan,
+        potential_v1_deferral, v1_cards_scan_cursor, v1_deferral, v1_lane, v1_rotation,
     )
     from .content_quality import word_count
     from .html_cleaner import clean_html
@@ -7762,6 +7770,26 @@ def build_cards(
     provisional = {lane: set() for lane in ("new", "partial", "recovery")}
     provisional_uncertain: set[int] = set()
     uncertain_quota = max(0, int(getattr(config, "uncertain_second_pass_limit", 5)))
+    invalid_deferral_ids: set[int] = set()
+
+    def _deferred_or_corrupt(post: dict[str, Any], *, hydrated: bool) -> bool:
+        post_id = int(post["id"])
+        if post_id in invalid_deferral_ids:
+            return True
+        try:
+            if hydrated:
+                return bool(v1_deferral(root, post, digest=_post_write_guard_signature))
+            return bool(potential_v1_deferral(root, post))
+        except V1DeferralCorruptError as exc:
+            invalid_deferral_ids.add(post_id)
+            for lane_ids in provisional.values():
+                lane_ids.discard(post_id)
+            provisional_uncertain.discard(post_id)
+            try:
+                append_telemetry(root, "cards_v1_deferral_blocked", post_id=post_id, error_code=exc.error_code)
+            except Exception:  # noqa: BLE001 - metrics cannot block healthy candidates
+                pass
+            return True
 
     def available_rework() -> int:
         return (len(provisional["partial"]) + len(provisional["recovery"] - provisional_uncertain)
@@ -7777,11 +7805,9 @@ def build_cards(
             if (
                 eligibility.eligible_for_v1 and not eligibility.is_v2 and lane
                 and (eligibility.state != STATE_UNCERTAIN or uncertain_second_pass_eligible(post))
-                # Only used to estimate depth, not to suppress a card.
-                and not (
-                    potential_v1_deferral(root, post) if lightweight_candidates
-                    else v1_deferral(root, post, digest=_post_write_guard_signature)
-                )
+                # A valid lightweight retry hint affects depth only. A
+                # malformed receipt is fail-closed for this ID regardless.
+                and not _deferred_or_corrupt(post, hydrated=not lightweight_candidates)
             ):
                 provisional[lane].add(post_id)
                 if eligibility.state == STATE_UNCERTAIN:
@@ -7896,14 +7922,14 @@ def build_cards(
         post_id = post.get("id")
         if (
             not isinstance(post_id, int) or post_id in seen or post_id in skipped
-            or epoch.is_protected(post_id)
+            or post_id in invalid_deferral_ids or epoch.is_protected(post_id)
         ):
             continue
         seen.add(post_id)
         eligibility = resolve_post_eligibility(post, root)
         if eligibility.is_v2 or not eligibility.eligible_for_v1:
             continue
-        if not lightweight_candidates and v1_deferral(root, post, digest=_post_write_guard_signature):
+        if not lightweight_candidates and _deferred_or_corrupt(post, hydrated=True):
             continue
         ordered.append(post)
     cards: list[dict[str, Any]] = []
@@ -7977,7 +8003,7 @@ def build_cards(
         state = eligibility.state
         if eligibility.is_v2 or not eligibility.eligible_for_v1:
             return None
-        if hydrated and v1_deferral(root, candidate, digest=_post_write_guard_signature):
+        if hydrated and _deferred_or_corrupt(candidate, hydrated=True):
             return None
         candidate_id = candidate.get("id")
         uncertain_retry_eligible = (
@@ -8248,6 +8274,7 @@ def build_cards(
         "cards_selection_candidates": len(ordered),
         "cards_selection_details_fetched": details_fetched,
         "cards_selection_featured_lookups": featured_lookups,
+        "v1_deferral_blocked_ids": sorted(invalid_deferral_ids),
         "pending_scan_complete": pending_scan_complete,
         "has_more_pending": False if pending_scan_complete is True else (
             True if pending_scan_complete is False else None

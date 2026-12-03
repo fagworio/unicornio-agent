@@ -73,6 +73,27 @@ mudança. Não reinstale o cron apenas para atualizar essa seção; preserve sua
 cadência, monitor e configurações. Em paradas, separe motivo por post de
 orçamento, tempo, instabilidade e integridade globais.
 
+### Recusa estrutural e recibo do Editorial
+
+O diagnóstico no preparo não veta o HTML original. Depois da geração e antes da
+busca, o plano valida a capacidade do HTML definitivo. Falta de abertura
+substantiva ou de espaçamento é recusa por ID, sem baixar mídia nem consumir vaga
+de apply. A normalização só usa divisões seguras e não relocaliza mídia retida.
+O adiamento local da estrutura, quando revisão e preparo conferem sob o lock do
+post, dura no máximo 30 minutos e não muda o estado do WordPress. Mudança da fonte,
+preparo mais novo comprovado ou expiração liberam nova avaliação. Um recibo de
+adiamento malformado bloqueia só o ID e permanece intacto; falha de leitura de
+armazenamento não é tratada como dado corrompido.
+
+Com `HERMES_SESSION_ID`, as etapas observadas ficam em
+`work/editorial-cycle-*.json`. No fim da sessão, a skill chama
+`editorial-cycle-finish --reason … --root .` uma vez. Uma interrupção pode
+deixar o recibo aberto e indica motivo terminal não confirmado, mesmo que algum
+comando tenha retornado zero. IDs ainda aguardando etapa não são reprovados.
+`single_checkout_source_sha` só é preenchido quando todas as etapas puderam
+ser ligadas ao mesmo checkout de código limpo; não substitui manifesto e
+readback para comprovar READY/publicação.
+
 ## Seleção de cards e diagnóstico de timeout
 
 `cards` percorre a fila em páginas leves (até 100 itens por consulta) e só

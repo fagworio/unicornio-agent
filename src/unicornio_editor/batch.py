@@ -9,6 +9,7 @@ invalidate the rest of a batch.
 from __future__ import annotations
 
 import datetime
+import hashlib
 import json
 import re
 import uuid
@@ -18,7 +19,10 @@ from typing import Any, Iterable
 from . import session_budget
 from .checklist import v1_image_quota
 from .eligibility import resolve_post_eligibility
-from .retry_policy import record_v1_prepare_turn, record_v1_prepared, v1_deferral, v1_lane
+from .retry_policy import (
+    V1DeferralCorruptError, V1DeferralStorageError, record_v1_prepare_turn,
+    record_v1_prepared, v1_deferral, v1_lane,
+)
 from .html_cleaner import remove_empty_paragraphs
 from .language import detect_language, localization_required
 from .media.relevance import extract_entities
@@ -65,6 +69,7 @@ from .workflow import (
 BATCH_SCHEMA_VERSION = 1
 MEDIA_BATCH_REPLACEMENT_RESERVE = 2
 MEDIA_BATCH_MAX_INLINE_TARGETS = 12
+V1_LAYOUT_BLOCK_CODES = frozenset({"insufficient_paragraph_slots", "insufficient_substantive_paragraphs"})
 _BATCH_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,95}$")
 _EDITORIAL_FAILURE_CLASSES = frozenset({
     "api_http_error", "rate_limited", "timeout", "transport_error", "invalid_response",
@@ -114,6 +119,7 @@ def resolve_batch_editorial_defaults(
             if getattr(config, "v1_original_cover_only", False):
                 editorial["media_plan"] = [row for row in editorial.get("media_plan") or [] if not (isinstance(row, dict) and row.get("is_featured"))]
             relevance = editorial.get("site_relevance") or {}
+            progress = None
             if root is not None and isinstance(relevance, dict) and relevance.get("decision") == "process":
                 try:
                     progress = verified_v1_media_progress(client, config, root, post) if config is not None else None
@@ -176,6 +182,26 @@ def resolve_batch_editorial_defaults(
                             )
                     except MediaInsertionError as exc:
                         item["media_assembly_error"] = {"error_code": exc.code, "reason": str(exc)}
+                elif (
+                    root is not None and config is not None and not editorial.get("media_plan")
+                    and not (progress or {}).get("finalization_pending")
+                    and isinstance(batch.get("batch_id"), str)
+                    and (batch_directory(root, batch["batch_id"]) / f"post-{post_id}.json").is_file()
+                    and _is_v1_ordinary_layout(body, categories, title, item["source_post_title"])
+                ):
+                    retained = item.get("partial_resume") or []
+                    entities = extract_entities(title=title, content_html=body, game_name=editorial.get("game_name"))
+                    coverage = (
+                        _reconcile_partial_media(body, title, entities, retained)[0]
+                        if retained else _images_summary(body, title, entities)
+                    )
+                    blocked = _probe_v1_ordinary_layout(
+                        body, coverage["missing"],
+                        allow_restructure=bool(item.get("fresh_layout_source_signature")) and not retained,
+                        retained_slots=tuple(row["paragraph_index"] for row in retained),
+                    )
+                    if blocked:
+                        item["media_assembly_error"] = blocked
         items.append(item)
     return {**batch, "items": items}
 
@@ -499,6 +525,22 @@ def build_media_resolve_batch_input(
                 f"post {post_id} precisa de {needed} imagens candidatas; "
                 "o limite atual de media-resolve-batch é 7"
             )
+        if targets is None and inline_deficit and _is_v1_ordinary_layout(
+            cleaned_html, categories, title, str(context.get("title") or ""),
+        ):
+            source_signature = context.get("queue_source_signature")
+            blocked = _probe_v1_ordinary_layout(
+                cleaned_html, inline_deficit,
+                allow_restructure=(
+                    context.get("fresh_media_layout_source") is True
+                    and isinstance(source_signature, str) and bool(re.fullmatch(r"[0-9a-f]{64}", source_signature))
+                    and not retained and not resume and not progress
+                ),
+                retained_slots=tuple(row["paragraph_index"] for row in retained),
+            )
+            if blocked:
+                blocked_posts.append({"post_id": post_id, **blocked})
+                continue
         subject = title if len(game_names) > 1 else game_name or title
         if not subject:
             raise BatchError(f"subject vazio ao montar mídia para post {post_id}")
@@ -641,6 +683,40 @@ def _media_manifest_candidate(candidate: dict[str, Any], *, subject: str, query:
     if verdict:
         item["evidence_verdict"] = verdict
     return item
+
+
+def _is_v1_ordinary_layout(html: str, categories: Any, *titles: str) -> bool:
+    return all(detect_list_format(title, html, categories) is None for title in titles)
+
+
+def _v1_layout_block(
+    exc: MediaInsertionError, html: str, count: int, retained_slots: tuple[int, ...],
+) -> dict[str, str]:
+    # Bind deferral to the actual generated structure, not just the source post.
+    structure = json.dumps([html, count, sorted(retained_slots)], ensure_ascii=False, separators=(",", ":"))
+    return {
+        "error_code": exc.code,
+        "reason": str(exc),
+        "layout_signature": hashlib.sha256(structure.encode("utf-8")).hexdigest(),
+    }
+
+
+def _probe_v1_ordinary_layout(
+    html: str, count: int, *, allow_restructure: bool, retained_slots: tuple[int, ...] = (),
+) -> dict[str, str] | None:
+    """Prove placement capacity without candidates or authorizing a body write."""
+    if count <= 0:
+        return None
+    try:
+        _plan_v1_normal_inline(
+            html, [{} for _ in range(count)],
+            allow_restructure=allow_restructure, retained_slots=retained_slots,
+        )
+    except MediaInsertionError as exc:
+        if exc.code not in V1_LAYOUT_BLOCK_CODES:
+            raise
+        return _v1_layout_block(exc, html, count, retained_slots)
+    return None
 
 
 def _plan_v1_normal_inline(
@@ -918,16 +994,14 @@ def merge_media_manifest_into_editorial(
                     str(seo.get("title") or editorial.get("title") or ""),
                 )
                 fresh_source = item.get("fresh_layout_source_signature")
-                ordinary = bool(fresh_source) and all(
-                    detect_list_format(
-                        title, html, editorial.get("categories") or item.get("source_post_categories") or (),
-                    ) is None
-                    for title in titles
+                ordinary = bool(fresh_source) and _is_v1_ordinary_layout(
+                    html, editorial.get("categories") or item.get("source_post_categories") or (), *titles,
                 )
+                retained_slots = tuple(row["paragraph_index"] for row in retained)
                 try:
                     planned_html, inline, normalization = _plan_v1_normal_inline(
                         html, inline, allow_restructure=ordinary and not retained,
-                        retained_slots=tuple(row["paragraph_index"] for row in retained),
+                        retained_slots=retained_slots,
                     )
                     if planned_html != html:
                         item["media_layout_source_signature"] = fresh_source
@@ -937,13 +1011,10 @@ def merge_media_manifest_into_editorial(
                 except Exception as exc:
                     if (
                         isinstance(exc, MediaInsertionError)
-                        and exc.code == "insufficient_paragraph_slots"
+                        and exc.code in V1_LAYOUT_BLOCK_CODES
                         and str(item.get("status") or "ok") == "ok"
                     ):
-                        blocked = {
-                            "error_code": exc.code,
-                            "reason": str(exc),
-                        }
+                        blocked = _v1_layout_block(exc, html, len(inline), retained_slots)
                         item["media_assembly_error"] = blocked
                         report["layout_blocked"].append({"post_id": post_id, **blocked})
                         merged_items.append(item)
@@ -1439,11 +1510,23 @@ def _context_for_post(
             ],
         },
     }
+    original_layout = None
+    if resume is None and progress is None and _is_v1_ordinary_layout(
+        cleaned_html, post.get("categories") or (), title,
+    ):
+        probe = normal_media_slot_capacity(cleaned_html)
+        if images["missing"] > probe["capacity"]:
+            original_layout = {
+                "advisory": True,
+                "substantive_paragraphs": probe["substantive_paragraphs"],
+                "paragraph_count": probe["paragraph_count"],
+            }
     return {
         "schema_version": BATCH_SCHEMA_VERSION,
         "batch_id": batch_id,
         "post_id": post.get("id"),
         "status": post.get("status"),
+        **({"layout_diagnostic": original_layout} if original_layout is not None else {}),
         "state": state,
         "retry_mode": retry_mode,
         "previous_relevance_reason": previous_relevance_reason,
@@ -1533,7 +1616,7 @@ def _model_facing_context(envelope: dict[str, Any]) -> dict[str, Any]:
     }
     # Facts about prose structure, not an image quota or a request to find
     # media. Do not suggest rewriting an already verified media-only resume.
-    if resume is None:
+    if "media_only_resume" not in context:
         title = str(envelope.get("title") or "")
         html = str(envelope.get("cleaned_html") or "")
         categories = envelope.get("categories") or ()
@@ -1544,6 +1627,12 @@ def _model_facing_context(envelope: dict[str, Any]) -> dict[str, Any]:
                 context["requirements"]["editorial_structure"] = {
                     "list_items_promised": promised, "list_items_in_prepared_body": actual,
                 }
+        elif isinstance(envelope.get("layout_diagnostic"), dict):
+            context["requirements"]["editorial_structure"] = {
+                **envelope["layout_diagnostic"],
+                "guidance": "Organize a abertura e o corpo em parágrafos substantivos quando sustentado pela fonte. "
+                            "Não acrescente fatos ou espaçadores; este diagnóstico não é motivo de retry.",
+            }
     return context
 
 
@@ -1704,6 +1793,14 @@ def prepare_batch(
                 "error": str(exc)[:240],
                 "error_class": "quarantine",
             })
+        except V1DeferralCorruptError as exc:
+            items.append({
+                "post_id": post_id, "status": "preflight_blocked",
+                "error_code": exc.error_code, "error": str(exc),
+                "wordpress_changed": False,
+            })
+        except V1DeferralStorageError:
+            raise
         except V1PartialResumeError as exc:
             items.append({
                 "post_id": post_id, "status": "error", "error": str(exc),
