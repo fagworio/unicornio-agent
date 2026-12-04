@@ -395,3 +395,30 @@ def test_partial_subject_change_does_not_restart_search_or_overwrite_progress(pa
     assert client.updated == []
     assert (checkpoint.read_bytes(), draft.read_bytes()) == before
     assert post["meta"]["_hermes_media_completed"] == 4
+
+
+def test_ordinary_retry_does_not_spend_a_slot_on_a_proven_cover_derivative(case):
+    client, config, root, post, editorial, staged, _ = case
+    config = replace(config, v1_original_cover_only=True)
+    post["featured_media"] = 7
+    original = "https://wp.test/original.jpg"
+    client.assets[7] = {"id": 7, "source_url": original}
+    progress = wf._V1MediaProgress(client, config, root, post, editorial, None)
+    staged(101, progress)
+    staged(102, progress)
+    progress.record["rows"][0]["direct_image_url"] = original
+    progress.record["rows"][1]["direct_image_url"] = original + "?asset=different"
+    progress.save()
+    checkpoint = wf._partial_manifest_path(root, 42)
+    before = checkpoint.read_bytes()
+
+    def placed():
+        snapshot = wf.verified_v1_media_progress(client, config, root, post)
+        assert {row["media_id"] for row in snapshot["rows"]} == {101, 102}
+        rows, _ = wf.place_v1_retained_media(snapshot, editorial, title=wf._post_title(post), categories=())
+        assert checkpoint.read_bytes() == before
+        return [row["media_id"] for row in rows]
+
+    assert placed() == [102]
+    del client.assets[7]
+    assert placed() == [101, 102]

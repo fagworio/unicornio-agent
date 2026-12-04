@@ -2640,7 +2640,9 @@ def test_v1_cover_duplicate_repair_fills_one_slot_and_preserves_sibling(wordpres
 
     from unicornio_editor import workflow
     from unicornio_editor.manifest import manifest_matches, parse_manifest
+    from unicornio_editor.media import downloader
     from unicornio_editor.media.relevance import iter_content_images
+    from unicornio_editor.media.visual_hash import phash_from_path
 
     case = wordpress_e2e_case
     post_id = case.post_id("v1_cover_repeat_repair")
@@ -2656,17 +2658,28 @@ def test_v1_cover_duplicate_repair_fills_one_slot_and_preserves_sibling(wordpres
             workflow, "_validate_featured_candidate_vision",
             lambda *a, **k: pytest.fail("original cover must not use subject Vision"),
         )
+
+        original_transport = downloader.urlopen_remote
+
+        def local_transport(request, *, mode, **kwargs):
+            if request.full_url.startswith((source.base_url + "/", case.url + "/wp-content/uploads/")):
+                mode = "off"
+            return original_transport(request, mode=mode, **kwargs)
+
+        monkeypatch.setattr(downloader, "urlopen_remote", local_transport)
+
         def image_asset(name, seed, size):
             path = case.root / f"{name}.webp"
             with Image.open(io.BytesIO(_artwork(seed))) as image:
                 image.resize(size).save(path, "WEBP")
-            return case.client.upload_media(
+            return path, case.client.upload_media(
                 str(path), filename=path.name, title="Hollow Knight Silksong",
                 alt_text="Hollow Knight Silksong",
             )
 
-        cover = image_asset("Hollow-Knight-Silksong-cover-repeat", 1, (1280, 720))
-        inline = image_asset("Hollow-Knight-Silksong-retained", 2, (800, 450))
+        _, cover = image_asset("Hollow-Knight-Silksong-cover-repeat", 1, (1280, 720))
+        inline_path, inline = image_asset("Hollow-Knight-Silksong-retained", 2, (800, 450))
+        repeat_path, repeat = image_asset("Hollow-Knight-Silksong-derived-cover", 1, (800, 450))
         duplicate_html = (
             f'<figure><img src="{cover["source_url"]}" alt="Hollow Knight Silksong" />'
             '<figcaption>Crédito: Team Cherry.</figcaption></figure>'
@@ -2676,31 +2689,64 @@ def test_v1_cover_duplicate_repair_fills_one_slot_and_preserves_sibling(wordpres
             '<figcaption>Crédito: Team Cherry.</figcaption></figure>'
         )
         body = expected["cleaned_html"].replace("</p>", "</p>" + duplicate_html, 1) + inline_html
+        article = expected["cleaned_html"]
         for target in (post_id, stale_id):
             case.client.update_post(target, {
-                "title": expected["seo"]["title"], "content": body, "featured_media": cover["id"],
-                "meta": {"original_link": f"{source.base_url}/article", "_hermes_state": "new"},
+                "title": expected["seo"]["title"],
+                "content": article if target == post_id else body,
+                "featured_media": cover["id"],
+                "meta": {
+                    "original_link": f"{source.base_url}/article",
+                    "_hermes_state": "blocked" if target == post_id else "new",
+                    "_hermes_next_retry_at": "2000-01-01T00:00:00+00:00",
+                },
             })
+        # A prior run already validated both images. Neither was committed to
+        # the body; the first derives from the original WordPress cover.
+        progress = workflow._V1MediaProgress(
+            case.client, config, case.root, case.client.get_post(post_id), expected, None,
+        )
+        distinct_url = f"{source.base_url}/images/hollow-knight-silksong-screenshot-one.png"
+        for pos, path, media, origin in (
+            (1, repeat_path, repeat, cover["source_url"]), (6, inline_path, inline, distinct_url),
+        ):
+            progress.remember({
+                "status": "accepted", "media_id": media["id"], "media_url": media["source_url"],
+                "width": 800, "height": 450, "paragraph_index": pos, "featured": False,
+                "direct_image_url": origin, "alt_text": "Hollow Knight Silksong",
+                "credit_text": "Crédito: Team Cherry.",
+                "sha256": hashlib.sha256(path.read_bytes()).hexdigest(), "phash": phash_from_path(str(path)),
+                "visual_verification": {"decision": "INITIAL", "comparisons": []},
+            })
+        journal = workflow._partial_manifest_path(case.root, post_id)
+        checkpoint_before = journal.read_bytes()
+        assert not list(iter_content_images(case.client.get_post(post_id)["content"]["raw"]))
         batch_id = "v1-cover-duplicate-repair"
         prepared = prepare_batch(case.client, config, case.root, [stale_id, post_id], batch_id=batch_id)
         assert prepared["prepared"] == 2, prepared
         payload = {"schema_version": 1, "batch_id": batch_id, "results": [
-            {"post_id": target, "status": "ok", "editorial": {**expected, "cleaned_html": body}}
+            {"post_id": target, "status": "ok", "editorial": {**expected, "cleaned_html": body if target == stale_id else article}}
             for target in (stale_id, post_id)
         ]}
         normalize_batch_featured_repeat(payload, case.root)
-        assert all(r["normalizations"] == ["featured_inline_repeat_removed"] for r in payload["results"])
-        assert all(r["editorial"]["cleaned_html"] == body.replace(duplicate_html, "") for r in payload["results"])
+        stale, resume = payload["results"]
+        assert stale["normalizations"] == ["featured_inline_repeat_removed"]
+        assert stale["editorial"]["cleaned_html"] == body.replace(duplicate_html, "")
+        assert resume["editorial"]["cleaned_html"] == article
         requested = build_media_resolve_batch_input(payload, case.root, media_source_policy="credit_only")
-        assert [row["needed"] for row in requested["posts"]] == [1, 1], requested
-        assert all(not row["featured_required"] and row["excluded_direct_image_urls"] == [cover["source_url"]]
-                   for row in requested["posts"])
+        requests = {row["post_id"]: row for row in requested["posts"]}
+        assert set(requests) == {stale_id, post_id}
+        assert all(row["needed"] == 1 and not row["featured_required"] for row in requests.values()), requests
+        assert requests[stale_id]["excluded_direct_image_urls"] == [cover["source_url"]]
+        assert requests[post_id]["existing_media_ids"] == [inline["id"]]
+        assert set(requests[post_id]["excluded_direct_image_urls"]) == {distinct_url, cover["source_url"]}
+        assert journal.read_bytes() == checkpoint_before
         directory = case.root / "work" / "batches" / batch_id
         manifest_path = directory / "media.manifest.json"
         manifest_path.write_text(json.dumps({
             "schema_version": 1, "batch_id": batch_id, "posts": [{
                 **row, "candidates": [{
-                    "direct_image_url": f"{source.base_url}/hollow-knight-silksong-screenshot-two.png",
+                    "direct_image_url": f"{source.base_url}/images/hollow-knight-silksong-screenshot-two.png",
                     "source_label": "Team Cherry",
                     "alt_text": "Hollow Knight Silksong",
                     "credit_text": "Crédito: Team Cherry",
@@ -2725,7 +2771,8 @@ def test_v1_cover_duplicate_repair_fills_one_slot_and_preserves_sibling(wordpres
         after = case.client.get_post(post_id)
         urls = [row["src"] for row in iter_content_images(after["content"]["raw"])]
         assert len(urls) == len(set(urls)) == 2 and inline["source_url"] in urls
-        assert cover["source_url"] not in urls
+        assert cover["source_url"] not in urls and repeat["source_url"] not in urls
+        assert case.client.get_media(repeat["id"])["source_url"] == repeat["source_url"]
         assert after["featured_media"] == cover["id"]
         assert after["status"] == "pending" and after["meta"]["_hermes_state"] == "ready"
         assert manifest_matches(after, parse_manifest(after["meta"]["_hermes_ready_manifest"]),

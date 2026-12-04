@@ -64,6 +64,7 @@ from .workflow import (
     place_v1_retained_media,
     bind_v1_media_progress_editorial,
     guard_v1_partial_subject,
+    _v1_original_cover_url,
     verified_v1_media_progress,
     verified_v1_partial_resume,
 )
@@ -646,9 +647,13 @@ def build_media_resolve_batch_input(
             if repair_signature and repair_signature == context.get("queue_source_signature")
             and isinstance(featured, dict) else None
         )
+        resumed_cover_url = (
+            progress.get("original_cover_url")
+            if isinstance(progress, dict) and promised_items is None and len(game_names) <= 1 else None
+        )
         excluded_urls = list(dict.fromkeys(
             [row["direct_image_url"] for row in retained_assets if row.get("direct_image_url")]
-            + ([repaired_cover_url] if isinstance(repaired_cover_url, str) and repaired_cover_url else [])
+            + [url for url in (repaired_cover_url, resumed_cover_url) if isinstance(url, str) and url]
         ))
         requests.append({
             "post_id": post_id,
@@ -1560,14 +1565,9 @@ def _context_for_post(
             exists and "<img" in cleaned_html.casefold() and progress is None and resume is None
             and state.get("state") != STATE_PARTIAL and not _load_partial_manifest(root, post["id"])
         ):
-            try:
-                attachment = client.get_media(original_id, timeout=2.0)
-            except (WordPressError, OSError, TimeoutError, TypeError):
-                attachment = None  # leave old checklist behavior if identity is absent
-            if isinstance(attachment, dict) and attachment.get("id") == original_id:
-                source_url = attachment.get("source_url")
-                if isinstance(source_url, str) and source_url.startswith(("https://", "http://")):
-                    featured["source_url"] = source_url
+            source_url = _v1_original_cover_url(client, original_id)
+            if source_url:
+                featured["source_url"] = source_url
     elif (
         isinstance(retained_featured, dict) and retained_featured.get("status") in {"valid", "verification_pending"}
         and type(retained_featured.get("media_id")) is int and retained_featured["media_id"] > 0

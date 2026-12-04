@@ -574,6 +574,20 @@ def _v1_bound_partial_rows(
     ]
 
 
+def _v1_original_cover_url(client: Any, featured_id: Any) -> str:
+    if type(featured_id) is not int or featured_id <= 0:
+        return ""
+    try:
+        kwargs = {"timeout": 2.0} if isinstance(client, WordPressClient) else {}
+        attachment = client.get_media(featured_id, **kwargs)
+    except (WordPressError, OSError, TimeoutError):
+        return ""  # The existing final checklist still handles unverified identity.
+    if not isinstance(attachment, dict) or attachment.get("id") != featured_id:
+        return ""
+    url = attachment.get("source_url")
+    return url.strip() if isinstance(url, str) and url.startswith(("https://", "http://")) else ""
+
+
 def verified_v1_media_progress(
     client: Any, config: Config, root: Path, post: dict[str, Any], *, reconcile_uploads: bool = False,
 ) -> dict[str, Any] | None:
@@ -664,7 +678,15 @@ def verified_v1_media_progress(
                 "seo": draft.get("seo"),
             }
     # Runtime projection only. Never persist these as independent proof.
-    return {**saved, "rows": accepted, "protect_partial_inline": partial_inline, "resume_draft": resume_draft}
+    cover_url = ""
+    if (
+        config.v1_original_cover_only and read_state(post).get("state") != STATE_PARTIAL
+        and not saved.get("ready_staged")
+        and any(not row.get("featured") and row.get("direct_image_url") for row in accepted)
+    ):
+        cover_url = _v1_original_cover_url(client, post.get("featured_media"))
+    return {**saved, "rows": accepted, "protect_partial_inline": partial_inline, "resume_draft": resume_draft,
+            "original_cover_url": cover_url}
 
 
 def bind_v1_media_progress_editorial(
@@ -721,9 +743,14 @@ def place_v1_retained_media(
     section_rows: dict[str, list[dict[str, Any]]] = {}
     retained = []
     featured = None
+    cover_url = progress.get("original_cover_url") if not is_list and len(game_names) <= 1 else None
     for row in progress["rows"]:
         if row.get("featured"):
             featured = row
+            continue
+        # An already approved derivation of this original is still the cover,
+        # not a new inline slot. Preserve the row and its attachment on disk.
+        if cover_url and cover_url in {row.get("direct_image_url"), row.get("media_url")}:
             continue
         if _canonical_image_url(row["media_url"]) in raw_urls:
             continue
@@ -802,6 +829,7 @@ class _V1MediaProgress:
         }
         self.record.pop("protect_partial_inline", None)
         self.record.pop("resume_draft", None)
+        self.record.pop("original_cover_url", None)
         self.record.pop("ready_manifest", None)
         self.record.pop("ready_staged", None)
         self.record["source_title"] = _post_title(post)
