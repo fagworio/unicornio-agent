@@ -438,10 +438,9 @@ def normalize_batch_featured_repeat(batch: dict[str, Any], root: Path) -> None:
                    for t in (title, editorial.get("title") or title, seo_title or title))
         ):
             continue
-        key = _canonical_image_url(cover["source_url"])
-        repaired, removed = remove_confirmed_cover_blocks(
-            body, lambda url: _canonical_image_url(url) == key,
-        )
+        # Similar filenames or different query strings can represent different
+        # assets. Remove only the URL WordPress gave us for this attachment.
+        repaired, removed = remove_confirmed_cover_blocks(body, lambda url: url == cover["source_url"])
         if removed:
             editorial["cleaned_html"] = repaired
             item["cover_repair_source_signature"] = signature
