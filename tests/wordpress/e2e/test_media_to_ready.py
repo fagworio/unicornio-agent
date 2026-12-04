@@ -2123,6 +2123,18 @@ def test_v1_partial_subject_default_reuses_four_and_reaches_ready(wordpress_e2e_
     )
 
 
+def test_v1_media_retry_fills_one_of_six_without_reuploading_approved_media(
+    wordpress_e2e_case, monkeypatch,
+):
+    """116451-shaped retry: the only missing slot is filled on an isolated WordPress."""
+    scenario = "v1_media_retry_five_to_six"
+    _v1_mixed_rework_resume(
+        wordpress_e2e_case, monkeypatch, fixture_prefix=scenario,
+        required=6, retained_inline=5, paragraphs=36, observation=scenario,
+        supplemental_search=True,
+    )
+
+
 def test_v1_stale_partial_quota_recomputes_two_of_four_and_reaches_ready(wordpress_e2e_case, monkeypatch):
     _v1_mixed_rework_resume(
         wordpress_e2e_case, monkeypatch, fixture_prefix="v1_stale_partial_quota",
@@ -2134,6 +2146,7 @@ def test_v1_stale_partial_quota_recomputes_two_of_four_and_reaches_ready(wordpre
 def _v1_mixed_rework_resume(
     case, monkeypatch, *, fixture_prefix, required, retained_inline, paragraphs, observation,
     cover_shadow=False, stale_partial_quota=False, padded_revised_seo=False, resume_identity=False,
+    supplemental_search=False,
 ):
     """Real WP writes and readback; local deterministic image and video evidence."""
     from dataclasses import replace
@@ -2182,6 +2195,10 @@ def _v1_mixed_rework_resume(
 
         assert minimum_image_count(word_count(first["cleaned_html"])) == required
         deficit = required - retained_inline
+        genuine_media_partial = supplemental_search or stale_partial_quota
+        # Keep the imported cover and retry candidates distinct from the seeded inline assets.
+        cover_index = 16 if resume_identity or retained_inline >= 4 else 13
+        retry_index = max(14, 10 + retained_inline)
         for post_id, editorial in [(first_id, first), (sibling_id, sibling)]:
             case.client.update_post(post_id, {
                 "title": editorial["seo"]["title"],
@@ -2227,28 +2244,31 @@ def _v1_mixed_rework_resume(
                 return {**checklist, "items": items}
             return checklist
 
-        if not stale_partial_quota:
+        if not genuine_media_partial:
             monkeypatch.setattr(workflow, "run_pre_publish_checklist", first_pass_with_trailer_hold)
         first_result, sibling_result = batch(
             "mixed-first",
             (first_id, {**first, "media_plan": plan_normal_media_insertions(
                 first["cleaned_html"], [plan(i) for i in range(10, 10 + retained_inline)]
-            ) + [plan(16 if resume_identity else 13, True)]}),
+            ) + [plan(cover_index, True)]}),
             (sibling_id, {**sibling, "media_plan": plan_normal_media_insertions(
                 sibling["cleaned_html"], [plan(17), plan(18)]
             ) + [plan(19, True)]}),
         )
-        assert first_result["status"] == ("partial" if stale_partial_quota else "needs_rework"), first_result
+        assert first_result["status"] == ("partial" if genuine_media_partial else "needs_rework"), first_result
         assert sibling_result["status"] == "ready", sibling_result
         wp_first = case.client.get_post(first_id)
-        assert wp_first["meta"]["_hermes_state"] == ("partial" if stale_partial_quota else "blocked")
+        assert wp_first["meta"]["_hermes_state"] == ("partial" if genuine_media_partial else "blocked")
         assert not list(iter_content_images(wp_first["content"]["raw"]))
         receipt_path = case.root / "backups" / str(first_id) / "editorial.partial.json"
         saved_manifest = json.loads(receipt_path.read_text())
-        if stale_partial_quota:
-            assert (saved_manifest["required"], saved_manifest["completed"], saved_manifest["missing"]) == (4, 2, 2)
-            assert len(saved_manifest["accepted_media"]) == 2
+        if genuine_media_partial:
+            assert (saved_manifest["required"], saved_manifest["completed"], saved_manifest["missing"]) == (
+                required, retained_inline, deficit,
+            )
+            assert len(saved_manifest["accepted_media"]) == retained_inline
             assert saved_manifest["featured"]["status"] == "valid"
+        if stale_partial_quota:
             # Simulate a historical incomplete attempt incorrectly recorded as
             # 2/2; references and exact source/draft binding remain untouched.
             saved_manifest.update(required=2, completed=2, missing=0)
@@ -2256,6 +2276,7 @@ def _v1_mixed_rework_resume(
             case.client.update_post(first_id, {"meta": {
                 "_hermes_media_required": "2", "_hermes_media_completed": "2", "_hermes_media_missing": "0",
             }})
+        if genuine_media_partial:
             saved_rows = saved_manifest["accepted_media"]
         else:
             saved_rows = saved_manifest["v1_media_progress"]["rows"]
@@ -2272,7 +2293,7 @@ def _v1_mixed_rework_resume(
         due = {"_hermes_next_retry_at": "2000-01-01T00:00:00+00:00"}
         if cover_shadow:
             original_path = case.root / "legacy-retry-original.webp"
-            with Image.open(io.BytesIO(_artwork(16 if resume_identity else 13))) as image:
+            with Image.open(io.BytesIO(_artwork(cover_index))) as image:
                 image.resize((800, 450)).save(original_path, "WEBP")
             original = original_upload(
                 str(original_path), filename=original_path.name, title="Original import", alt_text="Capa original",
@@ -2301,7 +2322,7 @@ def _v1_mixed_rework_resume(
             config = replace(config, v1_original_cover_only=True)
         else:
             case.client.update_post(first_id, {"meta": due})
-        revised = dict(first) if stale_partial_quota else {
+        revised = dict(first) if genuine_media_partial else {
             **first, "cleaned_html": "<p>Uma rota revisada pelo reino de Pharloom.</p>" + first["cleaned_html"],
         }
         prepared = prepare_batch(case.client, config, case.root, [first_id], batch_id="mixed-resume")
@@ -2325,9 +2346,10 @@ def _v1_mixed_rework_resume(
         assert set(request["existing_media_ids"]) == set(retained)
 
         assert request["required_inline_images"] == required
-        if stale_partial_quota:
+        if genuine_media_partial:
             cover = saved_manifest["featured"]
-            assert json.loads(receipt_path.read_text())["required"] == 2  # prepare does not rewrite the checkpoint
+            stored_quota = 2 if stale_partial_quota else required
+            assert json.loads(receipt_path.read_text())["required"] == stored_quota  # prepare does not rewrite the checkpoint
         else:
             progress = workflow.verified_v1_media_progress(case.client, config, case.root, case.client.get_post(first_id))
             bound = workflow.bind_v1_media_progress_editorial(progress, revised)
@@ -2335,14 +2357,68 @@ def _v1_mixed_rework_resume(
             assert cover["media_id"] in retained
         manifests = case.root / "work" / "batches" / "mixed-resume"
         manifest_path = manifests / "media.manifest.json"
-        manifest_path.write_text(json.dumps({
-            "schema_version": 1, "batch_id": "mixed-resume",
-            "posts": [{
-                **request, "candidates": [
-                    {**plan(i), "verdict": "vision_pending"} for i in range(14, 14 + deficit)
-                ],
-            }],
-        }))
+        search_calls: list[tuple[str, int]] = []
+        if supplemental_search:
+            # The primary query rediscovers an approved attachment's source.
+            # Only alternate discovery can return the one missing image.
+            from unicornio_editor import cli
+            from unicornio_editor.media import search
+
+            main_query = request["query"]
+            second_query = f"{request['subject']} imagens oficiais"
+            assert main_query != second_query
+            retained_source = saved_rows[0]["direct_image_url"]
+            assert retained_source in request["excluded_direct_image_urls"]
+            new_source = plan(retry_index)["direct_image_url"]
+
+            def controlled_search(queries, *, limit, accept=None, **_kwargs):
+                rows = []
+                for query in queries:
+                    assert query in (main_query, second_query), query
+                    search_calls.append((query, limit))
+                    image_url = retained_source if query == main_query else new_source
+                    candidate = {
+                        **plan(retry_index),
+                        "candidate_id": "retained-source" if query == main_query else "new-source",
+                        "direct_image_url": image_url,
+                        "source_page_url": f"{source.base_url}/article",
+                        "engine": "controlled",
+                        "query": query,
+                        "usable": True,
+                        "width": 1600,
+                        "height": 900,
+                    }
+                    candidates = [candidate]
+                    if accept is not None:
+                        accept(candidates, query)
+                    rows.append({
+                        "query": query, "candidates": candidates,
+                        "completion_reason": "EXHAUSTED_VERIFIED", "engine_reports": {},
+                    })
+                return rows
+
+            monkeypatch.setattr(cli, "_reuse_from_library", lambda *_args, **_kwargs: [])
+            monkeypatch.setattr(search, "search_web_images_batch", controlled_search)
+            before_discovery = _snapshot(case.client.get_post(first_id))
+            discovery = _resolve_media_batch_dispatch(
+                case.client, config, case.root,
+                {"schema_version": 1, "batch_id": "mixed-resume", "posts": [request]}, full=True,
+            )
+            assert [query for query, _limit in search_calls] == [main_query, second_query]
+            assert search_calls[1][1] == deficit == 1
+            assert manifest_path.is_file()
+            assert [item["url"] for item in discovery["posts"][0]["candidates"]] == [new_source]
+            assert before_discovery == _snapshot(case.client.get_post(first_id))
+            assert len(uploads) == uploads_before
+        else:
+            manifest_path.write_text(json.dumps({
+                "schema_version": 1, "batch_id": "mixed-resume",
+                "posts": [{
+                    **request, "candidates": [
+                        {**plan(i), "verdict": "vision_pending"} for i in range(retry_index, retry_index + deficit)
+                    ],
+                }],
+            }))
         rebound = resolve_batch_editorial_defaults(case.client, {
             "batch_id": "mixed-resume", "schema_version": 1,
             "items": [{"post_id": first_id, "editorial": revised}],
@@ -2367,7 +2443,7 @@ def _v1_mixed_rework_resume(
         if cover_shadow:
             assert case.client.get_media(original["id"])["media_details"]["width"] == 800
         assert final["status"] == "pending" and final["meta"]["_hermes_state"] == "ready"
-        if cover_shadow or stale_partial_quota or padded_revised_seo:
+        if cover_shadow or genuine_media_partial or padded_revised_seo:
             from unicornio_editor.manifest import manifest_matches, parse_manifest
 
             meta = final["meta"]
@@ -2387,6 +2463,7 @@ def _v1_mixed_rework_resume(
             "scenario": observation, "post_id": first_id, "sibling_id": sibling_id,
             "retained": retained, "first": first_result["status"], "sibling": sibling_result["status"],
             **({"saved_legacy_quota": 2, "derived_quota": request["required_inline_images"]} if stale_partial_quota else {}),
+            **({"discovery_queries": search_calls, "recovery_candidate_count": 1} if supplemental_search else {}),
             "needed": request["needed"], "uploads_in_retry": deficit, "inline_final": required, "ready": True, "replay": replay["status"],
         })
 

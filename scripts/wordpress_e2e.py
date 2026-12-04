@@ -58,8 +58,10 @@ SCENARIOS = (
     "test_v1_partial_cover_receipt_keeps_verified_legacy_inline",
     "test_v1_partial_subject_default_reuses_four_and_reaches_ready",
     "test_v1_stale_partial_quota_recomputes_two_of_four_and_reaches_ready",
+    "test_v1_media_retry_fills_one_of_six_without_reuploading_approved_media",
 )
 SCENARIO_OPERATIONS = {
+    "v1_media_retry_fills_one_of_six_without_reuploading_approved_media": ["v1_media_retry_five_to_six"],
     "v1_partial_subject_default_reuses_four_and_reaches_ready": ["v1_partial_subject_default"],
     "v1_partial_cover_receipt_keeps_verified_legacy_inline": ["v1_partial_cover_receipt_keeps_verified_legacy_inline"],
     "v1_stale_partial_quota_recomputes_two_of_four_and_reaches_ready": ["v1_stale_partial_quota"],
@@ -98,6 +100,8 @@ SCENARIO_OPERATIONS = {
     ],
 }
 POST_FIXTURES = {
+    "v1_media_retry_five_to_six_first": ("pending", False),
+    "v1_media_retry_five_to_six_sibling": ("pending", False),
     "v1_partial_subject_default_first": ("pending", False),
     "v1_partial_subject_default_sibling": ("pending", False),
     "v1_partial_cover_receipt_keeps_verified_legacy_inline_first": ("pending", False),
