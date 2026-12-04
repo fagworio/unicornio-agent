@@ -28,6 +28,7 @@ from .batch import (
     batch_directory,
     build_media_resolve_batch_input,
     load_editorial_batch,
+    normalize_batch_editorial_copy,
     normalize_batch_game_headings,
     validate_batch_id,
 )
@@ -1032,6 +1033,7 @@ def generate_editorial_batch(
         result["retry_mode"] = input_retry_modes.get(int(result["post_id"]), "")
     if emit_media_input:
         normalize_batch_game_headings(normalized, operation_root, media_source_policy=media_source_policy)
+        normalize_batch_editorial_copy(normalized, operation_root)
     normalized["source_input_sha256"] = input_sha256
     output = _write_json(destination, normalized)
     _write_editorial_output_integrity(

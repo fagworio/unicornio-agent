@@ -18,6 +18,7 @@ from typing import Any, Iterable
 
 from . import session_budget
 from .checklist import v1_image_quota
+from .content_quality import normalize_editorial_dashes
 from .eligibility import resolve_post_eligibility
 from .retry_policy import (
     V1DeferralCorruptError, V1DeferralStorageError, record_v1_prepare_turn,
@@ -350,6 +351,41 @@ def normalize_batch_game_headings(batch: dict[str, Any], root: Path, *, media_so
         editorial["cleaned_html"] = repaired
         item["media_layout_source_signature"] = signature
         item.setdefault("normalizations", []).append("game_section_headings_restored")
+
+
+def normalize_batch_editorial_copy(batch: dict[str, Any], root: Path) -> None:
+    """Normalize newly generated V1 copy before hashing and media planning.
+
+    Leave source fallbacks, media-only retries, and every prepared checkpoint
+    untouched. The final checklist still validates the composed WordPress body.
+    """
+    batch_id = batch["batch_id"]
+    directory = batch_directory(root, batch_id)
+    for item in batch["results"]:
+        editorial = item.get("editorial") or {}
+        body = editorial.get("cleaned_html")
+        if (
+            item["status"] != "ok"
+            or (editorial.get("site_relevance") or {}).get("decision") != "process"
+            or not isinstance(body, str) or not body.strip()
+            or editorial.get("media_plan")
+            or "verified_media_resume_preserved" in (item.get("normalizations") or ())
+        ):
+            continue
+        try:
+            context = json.loads((directory / f'post-{item["post_id"]}.json').read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if (
+            not isinstance(context, dict)
+            or context.get("batch_id") != batch_id or context.get("post_id") != item["post_id"]
+            or "partial_resume" in context or "v1_media_progress" in context
+        ):
+            continue
+        repaired = normalize_editorial_dashes(body, prose_only=True)
+        if repaired != body:
+            editorial["cleaned_html"] = repaired
+            item.setdefault("normalizations", []).append("editorial_dashes_normalized")
 
 
 def build_media_resolve_batch_input(
@@ -1520,6 +1556,10 @@ def _context_for_post(
                 "advisory": True,
                 "substantive_paragraphs": probe["substantive_paragraphs"],
                 "paragraph_count": probe["paragraph_count"],
+                "minimum_substantive_lead_paragraphs": 2,
+                "minimum_paragraphs_for_layout": minimum_normal_article_paragraphs(
+                    images["missing"], allow_after_body=bool(probe["body_end_available"]),
+                ),
             }
     return {
         "schema_version": BATCH_SCHEMA_VERSION,
@@ -1630,8 +1670,10 @@ def _model_facing_context(envelope: dict[str, Any]) -> dict[str, Any]:
         elif isinstance(envelope.get("layout_diagnostic"), dict):
             context["requirements"]["editorial_structure"] = {
                 **envelope["layout_diagnostic"],
-                "guidance": "Organize a abertura e o corpo em parágrafos substantivos quando sustentado pela fonte. "
-                            "Não acrescente fatos ou espaçadores; este diagnóstico não é motivo de retry.",
+                "guidance": "Use dois parágrafos substantivos na abertura e, se a fonte sustentar, "
+                            "separe o restante em parágrafos de sentido completo. Use a meta estrutural "
+                            "como referência: não invente fatos, nem adicione texto de enchimento ou "
+                            "parágrafos vazios. Este diagnóstico não é motivo de retry.",
             }
     return context
 

@@ -64,20 +64,38 @@ def word_count(html: str) -> int:
     return len(re.findall(r"\b[\wÀ-ÿ]+\b", text))
 
 
-def normalize_editorial_dashes(html: str) -> str:
-    """Normalize typographic dashes in text without changing HTML markup.
+# These spans are not editorial prose. Consume whole tags (including quoted
+# > characters), comments, and opaque code/script blocks without rewriting.
+_HTML_TAG_REST = r"""(?:[^<>"']|"[^"]*"|'[^']*')*"""
+_OPAQUE_DASH_SPANS = re.compile(
+    rf"<!--.*?-->|<(?P<raw>script|style|code|pre|textarea)(?=[\s>]){_HTML_TAG_REST}>.*?</(?P=raw)\s*>"
+    rf"|<[/!?]?[a-z]{_HTML_TAG_REST}>|https?://[^\s<>]+",
+    re.IGNORECASE | re.DOTALL,
+)
+_DASH_IN_PROSE = re.compile(r"[—–]|&(?:mdash|ndash|#0*821[12]|#x0*201[34]);", re.IGNORECASE)
 
-    Provider output is allowed to use either em or en dashes, but the
-    publication gate intentionally rejects them because they recur in low
-    quality copy.  This repair is deterministic and runs before the provider
-    is asked to regenerate the article.  Splitting tags from text keeps URLs,
-    attributes and tag syntax untouched.
+
+def normalize_editorial_dashes(html: str, *, prose_only: bool = False) -> str:
+    """Normalize typographic dashes; opt in to prose-only V1 formatting.
+
+    Keep the legacy rendering of already established consumers by default.
+    Fresh V1 drafts also normalize entities without rewriting opaque blocks,
+    comments, quoted tag attributes or bare URLs.
     """
-    parts = re.split(r"(<[^>]+>)", str(html or ""))
-    return "".join(
-        part if part.startswith("<") else part.replace("—", " - ").replace("–", " - ")
-        for part in parts
-    )
+    body = str(html or "")
+    if not prose_only:
+        return "".join(
+            part if part.startswith("<") else part.replace("—", " - ").replace("–", " - ")
+            for part in re.split(r"(<[^>]+>)", body)
+        )
+    parts: list[str] = []
+    end = 0
+    for match in _OPAQUE_DASH_SPANS.finditer(body):
+        parts.append(_DASH_IN_PROSE.sub(" - ", body[end:match.start()]))
+        parts.append(match.group())
+        end = match.end()
+    parts.append(_DASH_IN_PROSE.sub(" - ", body[end:]))
+    return "".join(parts)
 
 
 def minimum_image_count(words: int) -> int:
