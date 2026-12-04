@@ -2701,7 +2701,6 @@ def test_v1_cover_duplicate_repair_fills_one_slot_and_preserves_sibling(wordpres
             "schema_version": 1, "batch_id": batch_id, "posts": [{
                 **row, "candidates": [{
                     "direct_image_url": f"{source.base_url}/hollow-knight-silksong-screenshot-two.png",
-                    "source_page_url": f"{source.base_url}/article",
                     "source_label": "Team Cherry",
                     "alt_text": "Hollow Knight Silksong",
                     "credit_text": "Crédito: Team Cherry",
