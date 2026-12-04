@@ -4486,12 +4486,18 @@ def _execute_media_plan(
                         decision = {**cached, "verdict": "accept", "accepted": True}
                         decision_source = "cache_same_model_context_bytes"
                     elif (
-                        not is_featured and cached and cached.get("status") == "UNRELATED"
+                        post_id is not None and not is_featured
+                        and cached and cached.get("status") == "UNRELATED"
                         and cached.get("verdict") == "reject"
                         and cached.get("image_sha256") == identity.sha256
                         and cached.get("context_key") == cache_context
                         and cached.get("subject") == subject and cached.get("image_role") == "inline"
                         and cached.get("policy_version") == VISION_POLICY_VERSION
+                        # Only reuse this advisory negative in a later apply.
+                        # Keep reservation/Vision behavior unchanged within
+                        # a single ordered fallback chain.
+                        and cached.get("rejected_attempt_id")
+                        and cached["rejected_attempt_id"] != media_attempt_id
                         and isinstance(cached.get("rejected_at"), (int, float))
                         and 0 <= time.time() - cached["rejected_at"] <= 6 * 3600
                     ):
@@ -4587,12 +4593,15 @@ def _execute_media_plan(
                         if needs_high:
                             code = "vision_high_detail_pending"
                         if (
-                            not is_featured and decision_source == "vision_provider"
+                            post_id is not None and not is_featured and decision_source == "vision_provider"
                             and verdict == "reject" and decision.get("status") == "UNRELATED"
                         ):
                             set_cached_decision(
                                 root, str(download_url), subject,
-                                vision_evidence_record | {"rejected_at": time.time(), "reason": reason},
+                                vision_evidence_record | {
+                                    "rejected_attempt_id": media_attempt_id,
+                                    "rejected_at": time.time(), "reason": reason,
+                                },
                                 image_sha256=identity.sha256, policy=cache_policy,
                                 model_identity=model_identity, context_key=cache_context,
                             )
