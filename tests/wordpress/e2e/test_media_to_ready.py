@@ -21,6 +21,7 @@ from unicornio_editor.batch import (
     load_media_resolve_batch,
     load_editorial_batch,
     merge_media_manifest_into_editorial,
+    normalize_batch_featured_repeat,
     prepare_batch,
     resolve_batch_editorial_defaults,
 )
@@ -2632,4 +2633,111 @@ def test_v1_normalizes_only_original_cover_and_reaches_ready(wordpress_e2e_case,
             "operation": "v1_original_cover_ready", "source_cover_id": cover["id"],
             "normalized_cover_id": normalized["id"], "inline_count": len(inline),
             "semantic_vision_calls": len(source.vision_pixel_hashes), "after": _snapshot(after),
+        })
+
+def test_v1_cover_duplicate_repair_fills_one_slot_and_preserves_sibling(wordpress_e2e_case, monkeypatch):
+    from dataclasses import replace
+
+    from unicornio_editor import workflow
+    from unicornio_editor.manifest import manifest_matches, parse_manifest
+    from unicornio_editor.media.relevance import iter_content_images
+
+    case = wordpress_e2e_case
+    post_id = case.post_id("v1_cover_repeat_repair")
+    stale_id = case.post_id("v1_cover_repeat_stale")
+    with ControlledSource() as source:
+        config = replace(
+            _automatic_pipeline_config(case, source, post_id, media_source_policy="credit_only"),
+            v1_original_cover_only=True,
+        )
+        expected = _automatic_pipeline_editorial()
+        monkeypatch.setattr(workflow, "find_game_trailer_with_status", lambda *a, **k: (None, "search_failed"))
+        monkeypatch.setattr(
+            workflow, "_validate_featured_candidate_vision",
+            lambda *a, **k: pytest.fail("original cover must not use subject Vision"),
+        )
+        def image_asset(name, seed, size):
+            path = case.root / f"{name}.webp"
+            with Image.open(io.BytesIO(_artwork(seed))) as image:
+                image.resize(size).save(path, "WEBP")
+            return case.client.upload_media(
+                str(path), filename=path.name, title="Hollow Knight Silksong",
+                alt_text="Hollow Knight Silksong",
+            )
+
+        cover = image_asset("Hollow-Knight-Silksong-cover-repeat", 1, (1280, 720))
+        inline = image_asset("Hollow-Knight-Silksong-retained", 2, (800, 450))
+        duplicate_html = (
+            f'<figure><img src="{cover["source_url"]}" alt="Hollow Knight Silksong" />'
+            '<figcaption>Crédito: Team Cherry.</figcaption></figure>'
+        )
+        inline_html = (
+            f'<figure><img src="{inline["source_url"]}" width="800" height="450" alt="Hollow Knight Silksong" />'
+            '<figcaption>Crédito: Team Cherry.</figcaption></figure>'
+        )
+        body = expected["cleaned_html"].replace("</p>", "</p>" + duplicate_html, 1) + inline_html
+        for target in (post_id, stale_id):
+            case.client.update_post(target, {
+                "title": expected["seo"]["title"], "content": body, "featured_media": cover["id"],
+                "meta": {"original_link": f"{source.base_url}/article", "_hermes_state": "new"},
+            })
+        batch_id = "v1-cover-duplicate-repair"
+        prepared = prepare_batch(case.client, config, case.root, [stale_id, post_id], batch_id=batch_id)
+        assert prepared["prepared"] == 2, prepared
+        payload = {"schema_version": 1, "batch_id": batch_id, "results": [
+            {"post_id": target, "status": "ok", "editorial": {**expected, "cleaned_html": body}}
+            for target in (stale_id, post_id)
+        ]}
+        normalize_batch_featured_repeat(payload, case.root)
+        assert all(r["normalizations"] == ["featured_inline_repeat_removed"] for r in payload["results"])
+        assert all(r["editorial"]["cleaned_html"] == body.replace(duplicate_html, "") for r in payload["results"])
+        requested = build_media_resolve_batch_input(payload, case.root, media_source_policy="credit_only")
+        assert [row["needed"] for row in requested["posts"]] == [1, 1], requested
+        assert all(not row["featured_required"] and row["excluded_direct_image_urls"] == [cover["source_url"]]
+                   for row in requested["posts"])
+        directory = case.root / "work" / "batches" / batch_id
+        manifest_path = directory / "media.manifest.json"
+        manifest_path.write_text(json.dumps({
+            "schema_version": 1, "batch_id": batch_id, "posts": [{
+                **row, "candidates": [{
+                    "direct_image_url": f"{source.base_url}/hollow-knight-silksong-screenshot-two.png",
+                    "source_page_url": f"{source.base_url}/article",
+                    "source_label": "Team Cherry",
+                    "alt_text": "Hollow Knight Silksong",
+                    "credit_text": "Crédito: Team Cherry",
+                    "verdict": "vision_pending", "width": 1600, "height": 900,
+                }],
+            } for row in requested["posts"]],
+        }))
+        output = directory / "editorial.output.json"
+        output.write_text(json.dumps(payload))
+        # Source changes between the signed preparation and apply for one ID.
+        case.client.update_post(stale_id, {"content": body + "<p>Uma edição humana.</p>"})
+        changed = _snapshot(case.client.get_post(stale_id))
+        batch = resolve_batch_editorial_defaults(
+            case.client, load_editorial_batch(output), root=case.root, config=config,
+        )
+        merged, assembly = merge_media_manifest_into_editorial(batch, manifest_path, media_source_policy="credit_only")
+        assert assembly["assembled"] == 2, assembly
+        applied = _apply_editorial_batch(case.client, config, case.root, merged, compact=False)["posts"]
+        assert applied[0]["error_code"] == "featured_inline_repair_source_changed", applied
+        assert _snapshot(case.client.get_post(stale_id)) == changed
+        assert applied[1]["status"] == "ready", applied
+        after = case.client.get_post(post_id)
+        urls = [row["src"] for row in iter_content_images(after["content"]["raw"])]
+        assert len(urls) == len(set(urls)) == 2 and inline["source_url"] in urls
+        assert cover["source_url"] not in urls
+        assert after["featured_media"] == cover["id"]
+        assert after["status"] == "pending" and after["meta"]["_hermes_state"] == "ready"
+        assert manifest_matches(after, parse_manifest(after["meta"]["_hermes_ready_manifest"]),
+                                after["meta"]["_hermes_ready_hash"], policy_version=config.policy_version)
+        assert len(source.vision_pixel_hashes) == 1
+        again = _apply_editorial_batch(case.client, config, case.root, merged, compact=False)["posts"]
+        assert again[1]["status"] == "noop"
+        assert len(source.vision_pixel_hashes) == 1
+        case.observations.append({
+            "operation": "v1_cover_repeat_repair", "before_inline_deficit": 0,
+            "verified_inline_deficit": 1, "retained_inline_id": inline["id"],
+            "cover_id": cover["id"], "vision_calls": len(source.vision_pixel_hashes),
+            "stale_sibling_unchanged": True, "replay": "noop", "after": _snapshot(after),
         })

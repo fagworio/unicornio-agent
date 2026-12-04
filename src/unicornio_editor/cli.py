@@ -1769,6 +1769,10 @@ def _apply_editorial_batch(
                         {"media_layout_source_signature": item["media_layout_source_signature"]}
                         if item.get("media_layout_source_signature") else {}
                     ),
+                    **(
+                        {"cover_repair_source_signature": item["cover_repair_source_signature"]}
+                        if item.get("cover_repair_source_signature") else {}
+                    ),
                 )
                 audit = root / "backups" / str(post_id) / "apply.latest.json"
                 _write_audit(audit, {**result, "batch_id": batch_id})

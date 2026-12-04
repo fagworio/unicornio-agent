@@ -1100,6 +1100,7 @@ def apply_editorial(
     media_fallback_candidates: list[dict[str, Any]] | None = None,
     on_work_started: Callable[[], None] | None = None,
     media_layout_source_signature: str | None = None,
+    cover_repair_source_signature: str | None = None,
 ) -> dict[str, Any]:
     """Apply an editorial result while exclusively owning the post."""
     assert_post_not_quarantined(root, post_id, operation="apply")
@@ -1114,6 +1115,7 @@ def apply_editorial(
             media_fallback_candidates=media_fallback_candidates,
             on_work_started=on_work_started,
             media_layout_source_signature=media_layout_source_signature,
+            cover_repair_source_signature=cover_repair_source_signature,
         )
 
 
@@ -1166,6 +1168,7 @@ def _apply_editorial_unlocked(
     media_fallback_candidates: list[dict[str, Any]] | None = None,
     on_work_started: Callable[[], None] | None = None,
     media_layout_source_signature: str | None = None,
+    cover_repair_source_signature: str | None = None,
 ) -> dict[str, Any]:
     """Preflight completo: valida, resolve, executa mídia, monta conteúdo e
     roda o checklist INTEIRO antes de gravar qualquer coisa no WordPress.
@@ -1205,6 +1208,17 @@ def _apply_editorial_unlocked(
             "state": STATE_READY,
             "wordpress_changed": False,
             "idempotent": True,
+        }
+    if cover_repair_source_signature is not None and (
+        not config.v1_original_cover_only
+        or _post_write_guard_signature(post) != cover_repair_source_signature
+        or _partial_manifest_path(root, post_id).exists()
+    ):
+        return {
+            "post_id": post_id, "status": "preflight_blocked",
+            "error_code": "featured_inline_repair_source_changed",
+            "reason": "conteúdo, capa ou retomada mudou; prepare o post novamente",
+            "wordpress_changed": False,
         }
     try:
         eligibility = assert_v1_mutation_allowed(post, root, operation="apply")

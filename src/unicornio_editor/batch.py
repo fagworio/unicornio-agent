@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Any, Iterable
 
 from . import session_budget
-from .checklist import v1_image_quota
+from .checklist import _canonical_image_url, v1_image_quota
 from .content_quality import normalize_editorial_dashes
 from .eligibility import resolve_post_eligibility
 from .retry_policy import (
@@ -35,6 +35,7 @@ from .media.inserter import (
     normalize_normal_article_paragraphs,
     ordinary_game_media_slots,
     plan_normal_media_insertions,
+    remove_confirmed_cover_blocks,
     restore_game_section_headings,
     select_game_media_slots,
 )
@@ -388,6 +389,64 @@ def normalize_batch_editorial_copy(batch: dict[str, Any], root: Path) -> None:
             item.setdefault("normalizations", []).append("editorial_dashes_normalized")
 
 
+
+def normalize_batch_featured_repeat(batch: dict[str, Any], root: Path) -> None:
+    """Repair a proven original cover copy before planning the inline deficit.
+
+    Existing resume bodies and active media/checkpoint bindings are immutable.
+    A late or ambiguous visual match still goes through the normal checklist.
+    """
+    batch_id = batch["batch_id"]
+    directory = batch_directory(root, batch_id)
+    for item in batch["results"]:
+        editorial = item.get("editorial")
+        if (
+            item["status"] != "ok" or not isinstance(editorial, dict)
+            or (editorial.get("site_relevance") or {}).get("decision") != "process"
+            or editorial.get("media_plan")
+            or "verified_media_resume_preserved" in (item.get("normalizations") or ())
+        ):
+            continue
+        try:
+            context = json.loads((directory / f'post-{item["post_id"]}.json').read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if (
+            not isinstance(context, dict) or context.get("batch_id") != batch_id
+            or context.get("post_id") != item["post_id"]
+            or "partial_resume" in context or "v1_media_progress" in context
+        ):
+            continue
+        cover = context.get("featured")
+        signature = context.get("queue_source_signature")
+        body = editorial.get("cleaned_html") or context.get("cleaned_html")
+        if (
+            not isinstance(cover, dict) or cover.get("action") != "preserve"
+            or not isinstance(cover.get("source_url"), str)
+            or not cover["source_url"]
+            or not isinstance(signature, str) or not re.fullmatch(r"[0-9a-f]{64}", signature)
+            or not isinstance(body, str)
+        ):
+            continue
+        categories = editorial.get("categories") or context.get("categories") or ()
+        title = str(context.get("title") or "")
+        seo_title = (editorial.get("seo") or {}).get("title")
+        if (
+            len(split_game_names(editorial.get("game_name"))) > 1
+            or any(detect_list_format(str(t), body, categories) is not None
+                   for t in (title, editorial.get("title") or title, seo_title or title))
+        ):
+            continue
+        key = _canonical_image_url(cover["source_url"])
+        repaired, removed = remove_confirmed_cover_blocks(
+            body, lambda url: _canonical_image_url(url) == key,
+        )
+        if removed:
+            editorial["cleaned_html"] = repaired
+            item["cover_repair_source_signature"] = signature
+            item.setdefault("normalizations", []).append("featured_inline_repeat_removed")
+
+
 def build_media_resolve_batch_input(
     editorial_batch: dict[str, Any], root: Path | str, *, media_source_policy: str = "strict",
 ) -> dict[str, Any]:
@@ -581,6 +640,16 @@ def build_media_resolve_batch_input(
         if not subject:
             raise BatchError(f"subject vazio ao montar mídia para post {post_id}")
         retained_assets = retained + ([retained_cover] if retained_cover else [])
+        repair_signature = result.get("cover_repair_source_signature")
+        repaired_cover_url = (
+            featured.get("source_url")
+            if repair_signature and repair_signature == context.get("queue_source_signature")
+            and isinstance(featured, dict) else None
+        )
+        excluded_urls = list(dict.fromkeys(
+            [row["direct_image_url"] for row in retained_assets if row.get("direct_image_url")]
+            + ([repaired_cover_url] if isinstance(repaired_cover_url, str) and repaired_cover_url else [])
+        ))
         requests.append({
             "post_id": post_id,
             "subject": subject,
@@ -595,10 +664,8 @@ def build_media_resolve_batch_input(
                 "existing_media_ids": [row["media_id"] for row in retained_assets],
                 "existing_media_urls": [row["media_url"] for row in retained_assets],
                 "existing_media_phashes": {row["media_url"]: row["phash"] for row in retained_assets},
-                "excluded_direct_image_urls": list(dict.fromkeys(
-                    row["direct_image_url"] for row in retained_assets if row.get("direct_image_url")
-                )),
             } if retained_assets else {}),
+            **({"excluded_direct_image_urls": excluded_urls} if excluded_urls or retained_assets else {}),
             **({"targets": targets} if targets is not None else {}),
         })
     if len(requests) > 2:
@@ -1161,6 +1228,9 @@ def load_editorial_batch(path: Path | str) -> dict[str, Any]:
             **({"media_layout_source_signature": item["media_layout_source_signature"]}
                if isinstance(item.get("media_layout_source_signature"), str)
                and re.fullmatch(r"[0-9a-f]{64}", item["media_layout_source_signature"]) else {}),
+            **({"cover_repair_source_signature": item["cover_repair_source_signature"]}
+               if isinstance(item.get("cover_repair_source_signature"), str)
+               and re.fullmatch(r"[0-9a-f]{64}", item["cover_repair_source_signature"]) else {}),
         })
     return {
         "schema_version": BATCH_SCHEMA_VERSION,
@@ -1486,6 +1556,18 @@ def _context_for_post(
         exists = type(original_id) is int and original_id > 0
         featured = {"exists": exists, "valid": False, "action": "preserve" if exists else "manual",
                     "media_id": original_id if exists else None, "source": "wordpress_attachment"}
+        if (
+            exists and "<img" in cleaned_html.casefold() and progress is None and resume is None
+            and state.get("state") != STATE_PARTIAL and not _load_partial_manifest(root, post["id"])
+        ):
+            try:
+                attachment = client.get_media(original_id, timeout=2.0)
+            except (WordPressError, OSError, TimeoutError, TypeError):
+                attachment = None  # leave old checklist behavior if identity is absent
+            if isinstance(attachment, dict) and attachment.get("id") == original_id:
+                source_url = attachment.get("source_url")
+                if isinstance(source_url, str) and source_url.startswith(("https://", "http://")):
+                    featured["source_url"] = source_url
     elif (
         isinstance(retained_featured, dict) and retained_featured.get("status") in {"valid", "verification_pending"}
         and type(retained_featured.get("media_id")) is int and retained_featured["media_id"] > 0

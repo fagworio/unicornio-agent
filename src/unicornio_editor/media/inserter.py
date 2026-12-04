@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 from bisect import bisect_right
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from html import escape
 from html import unescape
 from html.parser import HTMLParser
@@ -618,6 +618,82 @@ def _v1_safe_block_starts(html: str, tags: tuple[str, ...] = ("p",)) -> dict[int
     if not parser.valid or parser.stack:
         return {}
     return offsets
+
+
+
+# A repair can remove a simple, isolated media block, never a gallery, link,
+# shortcode, identified wrapper or prose. Existing source is unchanged otherwise.
+_COVER_IMAGE = r"""(?P<image><img\b(?:[^>"']|"[^"]*"|'[^']*')*>)"""
+_COVER_CREDIT = r'(?:<figcaption(?:\s+class="[^"]*")?\s*>\s*Crédito:[^<]*</figcaption>\s*)?'
+_COVER_ONLY_BLOCKS = {
+    "figure": re.compile(
+        rf'<figure(?:\s+class="[^"]*")?\s*>\s*{_COVER_IMAGE}\s*{_COVER_CREDIT}</figure\s*>',
+        re.IGNORECASE,
+    ),
+    "p": re.compile(rf"<p\s*>\s*{_COVER_IMAGE}\s*</p\s*>", re.IGNORECASE),
+}
+
+
+class _SingleCoverImageAttrs(HTMLParser):
+    def __init__(self, html: str) -> None:
+        super().__init__()
+        self.attrs: list[tuple[str, str | None]] = []
+        self.feed(html)
+        self.close()
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag == "img":
+            self.attrs = attrs
+
+
+
+def remove_confirmed_cover_blocks(html: str, matches_cover: Callable[[str], bool]) -> tuple[str, int]:
+    """Remove only isolated figures/paragraphs whose actual src is confirmed.
+
+    The caller supplies trusted URL/identity evidence. This function neither
+    fetches media nor rewrites adjacent paragraphs, figures or their credits.
+    """
+    if "<img" not in html.casefold() or re.search(r"\[/?[a-z][\w-]*(?=[\s/\]])", html, re.IGNORECASE):
+        return html, 0
+    try:
+        offsets = _v1_safe_block_starts(html, ("figure", "p"))
+    except (AssertionError, ValueError):
+        return html, 0
+    removals = []
+    for start in offsets:
+        kind = "figure" if html[start:start + 7].casefold() == "<figure" else "p"
+        match = _COVER_ONLY_BLOCKS[kind].match(html, start)
+        if not match:
+            continue
+        try:
+            attrs = _SingleCoverImageAttrs(match["image"]).attrs
+            values = dict(attrs)
+            if len(values) != len(attrs) or {"id", "name"} & values.keys():
+                continue
+            sources = [values.get("src") or ""]
+            for attr in ("data-src", "data-lazy-src", "data-original"):
+                if values.get(attr):
+                    sources.append(values[attr] or "")
+            for attr in ("srcset", "data-srcset"):
+                for part in (values.get(attr) or "").split(","):
+                    if part.strip():
+                        sources.append(part.split()[0])
+            if not all(url and matches_cover(url) for url in sources):
+                continue
+        except (ValueError, AssertionError):
+            continue
+        # Preserve block-comment pairs; only remove a matched wp:image pair.
+        end = match.end()
+        before = re.search(r"<!--\s*wp:([\w/-]+)(?:\s+[^<>]*?)?\s*-->\s*$", html[:start])
+        after = re.match(r"\s*<!--\s*/wp:([\w/-]+)\s*-->", html[end:])
+        if before or after:
+            if not (before and after and before[1] == after[1] == "image"):
+                continue
+            start, end = before.start(), end + after.end()
+        removals.append((start, end))
+    for start, end in reversed(sorted(removals)):
+        html = html[:start] + html[end:]
+    return html, len(removals)
 
 
 def contains_media_subject(value: str, subject: str) -> bool:

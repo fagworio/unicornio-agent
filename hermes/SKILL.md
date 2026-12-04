@@ -47,6 +47,14 @@ final e os fatos preparados, grava `media.input.json` e informa
 `media_input.status`. Se for `required`, execute o caminho retornado por
 `media_input.path`; no V1 padrão `needed` inclui somente imagens internas.
 A capa original do WordPress é preservada e só normalizada para WebP 1280×720.
+
+Se a própria capa aparece em um bloco simples do corpo e a identidade do
+anexo foi confirmada, o gerador retira só essa cópia e recalcula o déficit
+antes de buscar imagens. Use a saída assinada do lote. Não mova a cópia para
+o fim, não altere a capa e não procure imagens extras quando o déficit for
+zero. Se o checklist ainda acusar `featured_inline_position`, registre a falha
+do post, mantenha as internas válidas e siga para os demais. O Vision verifica
+o assunto da imagem; não corrige posicionamento no HTML.
 Nunca busque ou envie candidata de capa; se ausente, o post requer capa manual. `media_input.blocked_posts` indica uma falha local de layout,
 como divergência na contagem de itens ou falta de alvos seguros. Os outros posts
 seguem normalmente. `media_input.partial_blocked` identifica posts com
