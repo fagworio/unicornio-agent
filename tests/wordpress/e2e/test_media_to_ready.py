@@ -2402,7 +2402,7 @@ def _v1_mixed_rework_resume(
             before_discovery = _snapshot(case.client.get_post(first_id))
             discovery = _resolve_media_batch_dispatch(
                 case.client, config, case.root,
-                {"schema_version": 1, "batch_id": "mixed-resume", "posts": [request]}, full=True,
+                load_media_resolve_batch(manifests / "media.input.json"), full=True,
             )
             assert [query for query, _limit in search_calls] == [main_query, second_query]
             assert search_calls[1][1] == deficit == 1

@@ -102,4 +102,3 @@ def test_publisher_diagnostics_do_not_replay_or_attribute_to_editorial(
         assert "sem repetir" in result.stdout
     else:
         assert "Publisher:" not in result.stdout
-
