@@ -180,7 +180,10 @@ def test_genuine_visual_decision_controls_upload(tmp_path, monkeypatch, media_ca
         if kind == "gameplay":
             assert rows[0]["alt_text"].startswith("Cena de gameplay:")
     else:
-        assert rows[0]["status"] == "rejected"
+        assert rows[0]["status"] == (
+            "inconclusive" if expected in {"vision_inconclusive", "vision_confidence_insufficient"}
+            else "rejected"
+        )
         assert rows[0]["reason_code"] == ("role_unsuitable" if expected == "role_dependent" else expected)
     if status == "UNRELATED" and confidence >= 0.80:
         assert len(calls) == 1, "explicit unrelated result must never take contextual fallback"
@@ -1400,3 +1403,63 @@ def test_v1_plan_preserves_generic_indexed_library_and_web_in_bounded_mix(tmp_pa
     assert {c["url"] for c in outcome["candidates"][1:]} == set(web_urls)
     assert all(c["verdict"] == "vision_pending" for c in outcome["candidates"])
     assert not calls
+
+
+def test_v1_incomplete_low_detail_defers_without_upload_or_free_retry(tmp_path, monkeypatch, media_case):
+    from dataclasses import replace
+
+    from unicornio_editor import workflow as wf
+
+    config, _ = media_case
+    config = replace(config, vision_max_low=1)
+    calls = []
+    events = []
+
+    def provider(**kwargs):
+        calls.append(kwargs["detail"])
+        return {"status": "MATCH", "confidence": 0.59, "visual_type": "screenshot"}
+
+    def no_upload(*args, **kwargs):
+        pytest.fail("inconclusive image must never upload")
+
+    monkeypatch.setattr(vision_gate, "_call_vision", provider)
+    monkeypatch.setattr(wf, "upload_image", no_upload)
+    monkeypatch.setattr(wf, "append_telemetry", lambda _root, event, **data: events.append((event, data)))
+    [row], _, _ = wf._execute_media_plan(
+        _generic_editorial(), config, object(), tmp_path, post_id=42, v1_visual_fallback=True,
+    )
+    assert calls == ["low"]
+    assert (row["status"], row["reason_code"], row["recoverable"]) == (
+        "deferred", "vision_high_detail_pending", True,
+    )
+    assert wf._is_deferred_media_verification(row)
+    assert wf._next_partial_no_progress(1, progress=False, media_results=[row]) == 2
+    assert row["vision_evidence"]["verdict"] == "inconclusive"
+    [summary] = [data for event, data in events if event == "media_post_summary"]
+    assert (summary["downloaded"], summary["converted"], summary["uploaded"]) == (1, 1, 0)
+    assert summary["vision_inconclusive"] == 1 and summary["vision_rejected"] == 0
+    media_events = [data for event, data in events if event == "media_funnel"]
+    assert {data["attempt_id"] for data in media_events} == {summary["attempt_id"]}
+    assert row["candidate_url_sha256"]
+
+
+def test_v1_same_pixels_reuse_only_conclusive_negative_in_same_post(tmp_path, monkeypatch, media_case):
+    from unicornio_editor import workflow as wf
+
+    config, _ = media_case
+    calls = []
+
+    def provider(**kwargs):
+        calls.append(kwargs["detail"])
+        return {"status": "UNRELATED", "confidence": 0.99, "visual_type": "screenshot"}
+
+    monkeypatch.setattr(vision_gate, "_call_vision", provider)
+    monkeypatch.setattr(wf, "upload_image", lambda *_args, **_kwargs: pytest.fail("must not upload"))
+    for post_id, url in [(42, "first"), (42, "renamed"), (43, "renamed")]:
+        editorial = _generic_editorial()
+        editorial["media_plan"][0]["direct_image_url"] = f"https://cdn.example/{url}.jpg"
+        [result], _, _ = wf._execute_media_plan(
+            editorial, config, object(), tmp_path, post_id=post_id, v1_visual_fallback=True,
+        )
+        assert (result["status"], result["reason_code"]) == ("rejected", "subject_mismatch")
+    assert calls == ["low", "low"]

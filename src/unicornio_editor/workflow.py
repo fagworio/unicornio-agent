@@ -3150,6 +3150,7 @@ def _is_deferred_media_verification(result: dict[str, Any]) -> bool:
         isinstance(result, dict) and result.get("status") == "deferred"
         and result.get("reason_code") in {
             "visual_identity_pending", "vision_provider_error", "vision_budget_exhausted",
+            "vision_high_detail_pending",
         }
     )
 
@@ -3160,8 +3161,14 @@ def _next_partial_no_progress(
     """Do not exhaust media retries for a visual-comparison outage."""
     if progress:
         return 0
-    if any(_is_deferred_media_verification(item) for item in media_results):
+    if any(
+        _is_deferred_media_verification(item)
+        and item.get("reason_code") != "vision_high_detail_pending"
+        for item in media_results
+    ):
         return max(0, int(current or 0))
+    # A low-detail result can remain inconclusive because of budget order,
+    # repeatedly. Keep the existing no-progress cap for this new retry kind.
     return max(0, int(current or 0)) + 1
 
 
@@ -3940,6 +3947,8 @@ def _execute_media_plan(
         return str(subjects_for_index[0].get("subject") or "") if subjects_for_index else ""
 
     attachment_cache: dict[int, dict[str, Any]] = {}
+    media_attempt_id = run_id or uuid.uuid4().hex
+    completed_stages: list[str] = []
 
     def _funnel(
         stage: str,
@@ -3950,9 +3959,12 @@ def _execute_media_plan(
         **decision_fields: Any,
     ) -> None:
         source = str(item.get("direct_image_url") or "")
+        if status == "passed":
+            completed_stages.append(stage)
         append_telemetry(
             root,
             "media_funnel",
+            attempt_id=media_attempt_id,
             stage=stage,
             status=status,
             item_index=position,
@@ -4039,6 +4051,8 @@ def _execute_media_plan(
             **result,
             "candidate_id": str(item.get("candidate_id") or hashlib.sha256(source.encode()).hexdigest()[:20]),
             "candidate_url": observed_url,
+            "candidate_url_sha256": hashlib.sha256(source.encode()).hexdigest() if source else "",
+            "target_id": str(item.get("target_id") or ""),
             "candidate_stage": stage,
             "technical_status": technical,
             "vision_attempted": bool(result.get("vision_attempted") or evidence.get("decision_source") == "vision_provider"),
@@ -4112,7 +4126,7 @@ def _execute_media_plan(
         fallback_vision_remaining -= sum(
             int(row.get("vision_calls") or 0) for row in (preflight or {}).get("featured_vision", [])
         )
-    fallback_vision_counts = {"approved": 0, "rejected": 0, "unavailable": 0}
+    fallback_vision_counts = {"approved": 0, "rejected": 0, "unavailable": 0, "inconclusive": 0}
     preflight_rejections = {
         int(row["index"]): str(row.get("reason") or "media-validate rejeitou o item")
         for row in ((preflight or {}).get("rejected") or [])
@@ -4471,6 +4485,18 @@ def _execute_media_plan(
                     ):
                         decision = {**cached, "verdict": "accept", "accepted": True}
                         decision_source = "cache_same_model_context_bytes"
+                    elif (
+                        not is_featured and cached and cached.get("status") == "UNRELATED"
+                        and cached.get("verdict") == "reject"
+                        and cached.get("image_sha256") == identity.sha256
+                        and cached.get("context_key") == cache_context
+                        and cached.get("subject") == subject and cached.get("image_role") == "inline"
+                        and cached.get("policy_version") == VISION_POLICY_VERSION
+                        and isinstance(cached.get("rejected_at"), (int, float))
+                        and 0 <= time.time() - cached["rejected_at"] <= 6 * 3600
+                    ):
+                        decision = {**cached, "accepted": False}
+                        decision_source = "cache_same_model_context_bytes"
                     else:
                         now = time.monotonic()
                         budget_seconds = config.media_operation_timeout_seconds
@@ -4537,7 +4563,19 @@ def _execute_media_plan(
                     # Historical inline verify can return accepted=True on
                     # inconclusive. With no source evidence that proves nothing.
                     if decision.get("verdict") != "accept":
-                        fallback_vision_counts["rejected"] += 1
+                        verdict = decision.get("verdict")
+                        needs_high = (
+                            verdict == "inconclusive"
+                            and config.vision_detail == "low"
+                            and not allow_high
+                            and decision.get("detail_used") != "high"
+                        )
+                        visual_status = (
+                            "deferred" if needs_high
+                            else "rejected" if verdict == "reject"
+                            else "inconclusive"
+                        )
+                        fallback_vision_counts["rejected" if verdict == "reject" else "inconclusive"] += 1
                         reason = str(decision.get("reason") or "imagem não confirmada visualmente")
                         code = (
                             "role_unsuitable"
@@ -4546,15 +4584,27 @@ def _execute_media_plan(
                             else "vision_confidence_insufficient" if decision.get("status") == "MATCH"
                             else "vision_inconclusive"
                         )
+                        if needs_high:
+                            code = "vision_high_detail_pending"
+                        if (
+                            not is_featured and decision_source == "vision_provider"
+                            and verdict == "reject" and decision.get("status") == "UNRELATED"
+                        ):
+                            set_cached_decision(
+                                root, str(download_url), subject,
+                                vision_evidence_record | {"rejected_at": time.time(), "reason": reason},
+                                image_sha256=identity.sha256, policy=cache_policy,
+                                model_identity=model_identity, context_key=cache_context,
+                            )
                         _funnel(
-                            stage, "rejected", item, position, reason,
+                            stage, visual_status, item, position, reason,
                             reason_code=code, **_vision_funnel_fields(vision_evidence_record),
                         )
                         return position, {
-                            "paragraph_index": item.get("paragraph_index"), "status": "rejected",
+                            "paragraph_index": item.get("paragraph_index"), "status": visual_status,
                             "detail": reason[:200], "reason_code": code,
-                            "failure_stage": stage, "failure_kind": str(decision.get("verdict") or ""),
-                            "recoverable": False, "vision_evidence": vision_evidence_record,
+                            "failure_stage": stage, "failure_kind": str(verdict or ""),
+                            "recoverable": needs_high, "vision_evidence": vision_evidence_record,
                         }
                     fallback_vision_counts["approved"] += 1
                     if decision_source == "vision_provider":
@@ -4884,7 +4934,7 @@ def _execute_media_plan(
                 status = str(result.get("status") or "").casefold()
                 reason_code = str(result.get("reason_code") or "").casefold()
                 stage = str(result.get("failure_stage") or "").casefold()
-                if status == "rejected":
+                if status in {"rejected", "inconclusive"}:
                     return reason_code != "vision_provider_error"
                 return status == "error" and stage in {"download", "source_verify", "conversion"}
 
@@ -5010,6 +5060,7 @@ def _execute_media_plan(
         root,
         "media_post_summary",
         post_id=post_id,
+        attempt_id=media_attempt_id,
         required=len(plan),
         found=len(plan),
         with_source=sum(bool(str(item.get("source_page_url") or "").strip()) for item in plan),
@@ -5045,9 +5096,10 @@ def _execute_media_plan(
         ),
         duplicate_frame=sum("duplicate" in str(result.get("detail") or "").casefold() for result in results),
         distinct=len({str(result.get("phash") or result.get("media_id") or "") for result in accepted_results}),
-        downloaded=sum(result.get("status") not in {"error"} for result in results),
-        converted=sum(bool(result.get("width") and result.get("height")) for result in results),
-        uploaded=sum(bool(result.get("media_id")) for result in results),
+        vision_inconclusive=fallback_vision_counts["inconclusive"],
+        downloaded=completed_stages.count("download"),
+        converted=completed_stages.count("conversion"),
+        uploaded=completed_stages.count("upload"),
         accepted=len(accepted_results),
     )
     return results, featured_id, featured_credit

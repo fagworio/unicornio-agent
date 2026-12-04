@@ -1988,6 +1988,48 @@ def _emit_engine_health(
         pass
 
 
+def _v1_previous_rejected_urls(root: Path, item: dict[str, Any], config: Any) -> set[str]:
+    """Bounded, advisory exclusions from the last real apply, for the same target."""
+    from .media.vision_cache import vision_model_identity
+
+    post_id = int(item["post_id"])
+    audit = root / "backups" / str(post_id) / "apply.latest.json"
+    try:
+        stat = audit.stat()
+        if not 0 <= time.time() - stat.st_mtime <= 6 * 3600 or stat.st_size > 2_000_000:
+            return set()
+        previous = json.loads(audit.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, ValueError):
+        return set()
+    if not isinstance(previous, dict) or previous.get("post_id") != post_id or previous.get("dry_run"):
+        return set()
+    model_identity = vision_model_identity(
+        str(getattr(config, "vision_base_url", "")), str(getattr(config, "vision_model", ""))
+    )
+    subject = str(item["subject"]).strip().casefold()
+    target_id = str(item.get("recovery_target_id") or "")
+    results = previous.get("media_plan_results")
+    if not isinstance(results, list):
+        return set()
+    hashes: set[str] = set()
+    for result in results[:20]:
+        if not isinstance(result, dict) or result.get("reason_code") != "subject_mismatch":
+            continue
+        evidence = result.get("vision_evidence")
+        if (
+            not isinstance(evidence, dict) or evidence.get("verdict") != "reject"
+            or str(evidence.get("subject") or "").strip().casefold() != subject
+            or evidence.get("image_role") != "inline"
+            or evidence.get("model_identity") != model_identity
+            or str(result.get("target_id") or "") != target_id
+        ):
+            continue
+        value = str(result.get("candidate_url_sha256") or "")
+        if re.fullmatch(r"[0-9a-f]{64}", value):
+            hashes.add(value)
+    return hashes
+
+
 def _resolve_media_batch(
     client: WordPressClient,
     config: Any,
@@ -2003,6 +2045,7 @@ def _resolve_media_batch(
     excluded_source_page_url_hashes: dict[int, set[str]] | None = None,
     attempt_id: str = "",
     v1_visual_fallback: bool = False,
+    v1_recovery_deadline: float | None = None,
 ) -> dict[str, Any]:
     """Resolve media for all posts without another Hermes/LLM turn.
 
@@ -2040,6 +2083,20 @@ def _resolve_media_batch(
     excluded_url_hashes = excluded_url_hashes or {}
     excluded_source_page_url_hashes = excluded_source_page_url_hashes or {}
     media_source_policy = str(getattr(config, "media_source_policy", "strict"))
+    recovery_enabled = v1_visual_fallback and media_source_policy == "credit_only"
+    attempt_id = attempt_id or (str(batch["batch_id"]) if recovery_enabled else "")
+    if recovery_enabled:
+        excluded_url_hashes = {
+            **excluded_url_hashes,
+            **{
+                int(row["post_id"]): (
+                    excluded_url_hashes.get(int(row["post_id"]), set())
+                    | _v1_previous_rejected_urls(root, row, config)
+                )
+                for row in posts
+                if row.get("role") != "featured" and row.get("featured_required") is not True
+            },
+        }
     reuse_by_post: dict[int, list[dict]] = {}
     pending_reuse_by_post: dict[int, list[dict]] = {}
     needed_web_by_post: dict[int, int] = {}
@@ -2201,6 +2258,9 @@ def _resolve_media_batch(
         return len(canonical_visual_representatives(accepted_candidates_by_query[str(query)]))
 
     reset_http_request_count()
+    search_budget = float(getattr(config, "media_operation_timeout_seconds", 180.0) or 0.0)
+    search_deadline = time.monotonic() + search_budget if search_budget > 0 else None
+    supplemental_queries = 0
     found = search_web_images_batch(
         queries,
         size=str(first.get("size") or "xga"),
@@ -2209,9 +2269,7 @@ def _resolve_media_batch(
         timeout=config.http_timeout,
         engine=str(first.get("engine") or "auto"),
         accept=accept if searchable else None,
-        budget_seconds=float(
-            getattr(config, "media_operation_timeout_seconds", 180.0) or 0.0
-        ),
+        budget_seconds=search_budget,
     )
     by_query = {str(row.get("query")): row.get("candidates") or [] for row in found}
     found_row_by_query = {str(row.get("query")): row for row in found}
@@ -2252,9 +2310,75 @@ def _resolve_media_batch(
             media_source_policy=str(getattr(config, "media_source_policy", "strict")),
             v1_visual_fallback=v1_visual_fallback,
         )
+        pending_reuse = pending_reuse_by_post[post_id]
+        recovery: dict[str, Any] | None = None
+        primary_urls = {
+            str(candidate.get("direct_image_url") or candidate.get("url") or "")
+            for candidate in [*aprovados, *pending_reuse]
+        } - {""}
+        missing_candidates = max(0, needed_web - len(primary_urls))
+        time_left = search_deadline - time.monotonic() if search_deadline is not None else 0
+        if v1_recovery_deadline is not None:
+            time_left = min(time_left, v1_recovery_deadline - time.monotonic())
+        # The alternative can supply only the unfilled candidate slots. A
+        # provisional hit still needs pixel approval; do not launch another
+        # query merely to replace provisionals or fill optional reserves.
+        if (
+            recovery_enabled and missing_candidates and time_left >= 1
+            and item.get("role") != "featured" and item.get("featured_required") is not True
+        ):
+            title = str(item.get("article_title") or "").casefold()
+            context = next(
+                (term for term in ("gameplay", "trailer", "episódio", "personagem", "anime")
+                 if re.search(rf"\b{term}\b", title) and term not in subject.casefold()),
+                "",
+            )
+            query = " ".join(filter(None, (subject.strip()[:180], context, "imagens oficiais")))
+            if query.casefold() != str(item["query"]).casefold():
+                supplemental_queries += 1
+                alternate = search_web_images_batch(
+                    [query], size=str(item.get("size") or "xga"), ratio=str(item.get("ratio") or "w"),
+                    limit=min(3, missing_candidates), timeout=min(config.http_timeout, time_left),
+                    engine=str(item.get("engine") or "auto"), budget_seconds=min(30.0, time_left),
+                )
+                extra_row = alternate[0] if alternate else {}
+                already_examined = {
+                    str(candidate.get("direct_image_url") or candidate.get("url") or "")
+                    for candidate in [*candidates, *pending_reuse, *reuso]
+                } - {""}
+                extras = list(extra_row.get("candidates") or [])
+                extra_accepted, extra_rejected, extra_deferred = _enriquecer_candidatos(
+                    extras, subject=subject, termo=query, verify=True, root=root,
+                    capacity=min(3, missing_candidates), post_id=post_id,
+                    existing_media_urls=item.get("existing_media_urls") or [],
+                    existing_media_phashes=item.get("existing_media_phashes") or {},
+                    excluded_urls=(excluded_urls.get(post_id, set())
+                                   | set(item.get("excluded_direct_image_urls") or []) | already_examined),
+                    excluded_source_page_urls=excluded_source_page_urls.get(post_id, set()),
+                    excluded_fingerprints=excluded_fingerprints.get(post_id, set()) | {
+                        str(candidate["phash"]) for candidate in aprovados if candidate.get("phash")
+                    },
+                    excluded_url_hashes=excluded_url_hashes.get(post_id, set()),
+                    excluded_source_page_url_hashes=excluded_source_page_url_hashes.get(post_id, set()),
+                    url_policy=str(getattr(config, "remote_url_policy", "audit") or "audit"),
+                    attempt_id=attempt_id, role=str(item.get("role") or ""),
+                    media_source_policy=media_source_policy, v1_visual_fallback=True,
+                )
+                aprovados.extend(extra_accepted)
+                rejeitados.extend(extra_rejected)
+                deferidos.extend(extra_deferred)
+                candidates.extend(extras)
+                recovery = {
+                    "query": query, "requested": min(3, missing_candidates),
+                    "found": len(extras), "eligible_candidates": len(extra_accepted),
+                    "completion_reason": str(extra_row.get("completion_reason") or "INCOMPLETE_PROVIDER"),
+                }
+                append_telemetry(
+                    root, "media_recovery_search", post_id=post_id, attempt_id=attempt_id,
+                    target_id=str(item.get("recovery_target_id") or ""), **recovery,
+                )
         total_candidates += len(candidates)
         total_rejected += len(rejeitados)
-        pending_reuse = pending_reuse_by_post[post_id]
         # A library lookup returned real candidates, not verified capacity.
         # Prefer bounded local candidates without suppressing web discovery.
         if pending_reuse:
@@ -2488,6 +2612,14 @@ def _resolve_media_batch(
         else:
             completion_reason = "PROVIDER_ERROR"
             search_completed = False
+        if recovery and (
+            recovery["completion_reason"] != "EXHAUSTED_VERIFIED"
+            or candidate_verification_incomplete
+        ) and completion_reason == "EXHAUSTED_VERIFIED":
+            # No new waiver: incomplete secondary traversal cannot be
+            # presented as verified exhaustion of the combined discovery.
+            completion_reason = "SEARCH_INCOMPLETE"
+            search_completed = False
         candidates_attempted = len(aprovados) + len(rejeitados)
         candidates_remaining = max(0, len(candidates) - candidates_attempted)
         search_progress = {
@@ -2496,7 +2628,8 @@ def _resolve_media_batch(
             # ``exhausted`` after the media plan has been converted/uploaded
             # and final pHashes are available.
             "exhausted": False,
-            "queries_attempted": 1 if needed_web > 0 else 0,
+            "queries_attempted": int(needed_web > 0) + int(recovery is not None),
+            **({"recovery": recovery} if recovery is not None else {}),
             "engines_attempted": list(engines_attempted),
             "engines_disabled": engines_disabled,
             "candidates_seen": len(candidates),
@@ -2545,8 +2678,11 @@ def _resolve_media_batch(
                 "next_fallback_engines": next_fallback_engines,
                 "fallback_available": bool(next_fallback_engines),
                 "technical_failures": sorted(non_verified_engine_failures),
-                "planned_queries": 1 if needed_web > 0 else 0,
-                "completed_queries": 1 if needed_web > 0 and search_completed else 0,
+                "planned_queries": int(needed_web > 0) + int(recovery is not None),
+                "completed_queries": (
+                    int(needed_web > 0 and search_completed)
+                    + int(bool(recovery) and recovery["completion_reason"] == "EXHAUSTED_VERIFIED")
+                ),
                 "verified": completion_reason == "EXHAUSTED_VERIFIED",
                 "accepted_visual_representatives": accepted_count,
                 "candidate_capacity": candidate_capacity_by_post[post_id],
@@ -2645,7 +2781,7 @@ def _resolve_media_batch(
         "economics": {
             "posts": len(output),
             "attempt_id": str(attempt_id or "")[:64],
-            "search_queries": len(queries),
+            "search_queries": len(queries) + supplemental_queries,
             "external_http_requests": http_request_count(),
             "candidates_examined": total_candidates,
             "candidates_rejected": total_rejected,
@@ -2659,7 +2795,7 @@ def _resolve_media_batch(
         batch_size=len(output),
         posts=len(output),
         attempt_id=str(attempt_id or "")[:64],
-        search_queries=len(queries),
+        search_queries=len(queries) + supplemental_queries,
         external_http_requests=http_request_count(),
         candidates_examined=total_candidates,
         candidates_rejected=total_rejected,
@@ -2715,6 +2851,8 @@ def _resolve_media_targets_batch(
     posts = batch.get("posts") or []
     output_by_id: dict[int, dict[str, Any]] = {}
     all_vision_items: list[dict[str, Any]] = []
+    recovery_budget = float(getattr(config, "media_operation_timeout_seconds", 180.0) or 0.0)
+    recovery_deadline = time.monotonic() + recovery_budget if recovery_budget > 0 else None
     economics = {
         "posts": len(posts),
         "search_queries": 0,
@@ -2776,6 +2914,7 @@ def _resolve_media_targets_batch(
                 "ratio": str(post.get("ratio") or "w"),
                 "engine": str(post.get("engine") or "auto"),
                 "role": target_role,
+                "recovery_target_id": target_id,
                 "featured_required": target_role == "featured",
                 "replacement_reserve": target_reserve,
                 "existing_media_ids": post.get("existing_media_ids") or [],
@@ -2799,8 +2938,9 @@ def _resolve_media_targets_batch(
                 excluded_fingerprints=excluded_fingerprints,
                 excluded_url_hashes=excluded_url_hashes,
                 excluded_source_page_url_hashes=excluded_source_page_url_hashes,
-                attempt_id=f"{attempt_id}:{target_id}"[:64],
+                attempt_id=f"{attempt_id or batch['batch_id']}:{target_id}"[:64],
                 v1_visual_fallback=v1_visual_fallback,
+                v1_recovery_deadline=recovery_deadline,
             )
             child_economics = resolved.get("economics") or {}
             economics["search_queries"] += int(child_economics.get("search_queries") or 0)
