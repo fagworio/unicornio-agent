@@ -143,6 +143,10 @@ def atomic_write(path, value, *, exclusive=False):
             os.unlink(tmp)
 atomic_write(history / f"{window_id}.json", report, exclusive=True)
 atomic_write(Path(root) / "work" / "publish-window.log", report)
+if final in {"PARTIAL_SUCCESS", "RETRYABLE_FAILURE"}:
+    # Hermes no-agent delivers stdout, not stderr, when the wrapper exits 0.
+    print(f"⚠️ Publisher: {final} (CLI 75, wrapper 0); "
+          "janela encerrada sem repetir a publicação. Consulte o recibo.")
 PY
 }
 
@@ -168,7 +172,11 @@ export EDITOR_DRY_RUN=false
 export PUBLISH_LIMIT=5
 
 
-if out="$("$ROOT/.venv/bin/unicornio-editor" publish-ready 2>&1)"; then
+# O ID editorial da .env serve para o relatório de custo, não para rotular
+# eventos do Publisher. Um ID real da sessão Hermes continua reconhecido; sem
+# essa evidência, não inventamos um ID de cron. O vazio explícito também impede
+# que o carregador do CLI recoloque o fallback editorial da .env.
+if out="$(HERMES_EDITORIAL_CRON_JOB_ID='' "$ROOT/.venv/bin/unicornio-editor" publish-ready 2>&1)"; then
     publish_status=0
   else
     publish_status=$?
