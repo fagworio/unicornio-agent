@@ -186,6 +186,28 @@ readback. Se Hermes não fornecer evidência estruturada de `vision_analyze`, a
 imagem fica bloqueada; texto do modelo nunca é prova de tool call. Uma segunda
 execução idêntica retorna `noop` e não repete custo, upload ou chamada externa.
 
+<!-- v1-headline-fidelity:start -->
+### Título e SEO: promessa fiel ao texto
+
+- Na geração editorial, revise o título de exibição e o título SEO contra o
+  HTML final e os fatos da fonte preparada. Corrija promessa, data, número,
+  plataforma ou região que o texto não sustenta; não invente nem amplie fatos.
+- Use o assunto ou a palavra-chave naturalmente e priorize um detalhe concreto
+  que dê vontade de ler. Pode despertar curiosidade se o texto a satisfaz, sem
+  exagero, clickbait ou repetição de palavras-chave. Preserve um título já
+  fiel e interessante, sem alteração só para variar a redação.
+- `title` é o título de exibição; `seo.title` tem até 65 caracteres e deve
+  transmitir a mesma promessa. Ajuste cada um só quando necessário e mantenha
+  os outros campos SEO válidos. Se a informação não está confirmada, omita-a
+  ou preserve a ressalva em vez de fazer uma promessa categórica.
+- Exemplo: se 6/12 é o aniversário de PaRappa e a campanha começou no Japão
+  em 4/12, use “PaRappa faz 30 anos: PlayStation lança avatares no Japão”.
+  Não anuncie chegada em 6/12 nem disponibilidade no Brasil sem confirmação.
+- Não reescreva título, SEO ou texto de uma retomada verificada só de mídia
+  por esta regra. Use a saída do gerador, sem editar arquivos assinados,
+  reabrir READY/publicados, forçar reprocessamento ou alterar o checklist.
+<!-- v1-headline-fidelity:end -->
+
 ## Orquestração e auditoria V2
 
 - Preserve `_hermes_work_state`, checkpoints, journals, manifests, tentativas,

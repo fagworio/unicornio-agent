@@ -98,6 +98,23 @@ class EditorialHandler(BaseHTTPRequestHandler):
         pass
 
 
+def _assert_headline_policy(test, prompt):
+    """Check the policy actually sent through each supported provider path."""
+    for rule in (
+        "Headline fidelity",
+        "final article body",
+        "Distinguish an anniversary from the",
+        "beyond its confirmed region",
+        "concrete, interesting detail the body delivers",
+        "unsupported promises",
+        "Keep a faithful, engaging title unchanged.",
+        "seo.title (at most 65 characters)",
+        "If the existing SEO title misleads, correct it",
+        "change title, SEO or body in a verified media_only_resume",
+    ):
+        test.assertIn(rule, prompt)
+
+
 def _walk_schema(node, path="root"):
     """Yield (path, node) for every dict that declares a JSON type."""
     if isinstance(node, dict):
@@ -567,6 +584,9 @@ class EditorialProviderTests(unittest.TestCase):
             result = self._run(root)
             self.assertEqual(result["provider_requests"], 1)
             self.assertEqual(len(EditorialHandler.calls), 1)
+            messages = EditorialHandler.calls[0]["messages"]
+            self.assertEqual(messages[0]["role"], "system")
+            _assert_headline_policy(self, messages[0]["content"])
             payload = json.loads(Path(result["output"]).read_text(encoding="utf-8"))
             self.assertEqual(payload["results"][0]["status"], "ok")
             self.assertEqual(payload["results"][1]["status"], "needs_retry")
@@ -784,6 +804,7 @@ class EditorialProviderTests(unittest.TestCase):
             self.assertEqual(result["provider_requests"], 1)
             call_hermes.assert_called_once()
             prompt = call_hermes.call_args.args[0]
+            _assert_headline_policy(self, prompt)
             self.assertIn('"batch_id": "editorial-test"', prompt)
             self.assertIn('"additionalProperties":false', prompt)
             telemetry = (root / "work" / "telemetry.jsonl").read_text(encoding="utf-8")

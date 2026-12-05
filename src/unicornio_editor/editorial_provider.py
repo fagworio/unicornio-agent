@@ -189,6 +189,21 @@ must be null unless the visible title really needs changing; cleaned_html and
 seo must be null unless a real change is required — never re-emit text or SEO
 the post already carries.
 
+Headline fidelity: for standard generation, compare the visible title and SEO
+title with the final article body (revised when applicable) and prepared source
+facts. Correct a misleading promise, including wrong dates, counts, platforms,
+regions or release/availability status. Distinguish an anniversary from the
+start of a campaign; do not generalize an offer beyond its confirmed region.
+When writing a title, lead with the subject or a natural focus keyword and use
+a concrete, interesting detail the body delivers. No clickbait, hype, keyword
+stuffing, or unsupported promises. Keep a faithful, engaging title unchanged.
+Use title for the visible headline and seo.title (at most 65 characters) for
+the same promise in search. If the existing SEO title misleads, correct it
+even when the visible title is sound; preserve the other valid SEO fields.
+Omit or qualify unsupported details rather than inventing facts.
+Do not use this rule to change title, SEO or body in a verified media_only_resume;
+follow its existing localization contract and preserve the approved draft.
+
 Neither images nor the trailer are resolved in this call: both are handled
 deterministically afterwards by the code. So: always return "media_plan": [];
 never invent image URLs, captions or provenance; never answer
