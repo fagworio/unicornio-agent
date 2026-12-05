@@ -18,6 +18,7 @@ import hashlib
 import json
 from typing import Any
 
+from .media.text import sanitize_title
 from .state import canonical_json
 
 META_READY_MANIFEST = "_hermes_ready_manifest"
@@ -38,6 +39,7 @@ def build_ready_manifest(
     original_link: str | None,
     editorial: dict[str, Any] | None,
     policy_version: int,
+    display_title: str | None = None,
 ) -> dict[str, Any]:
     """Manifest determinístico do estado pronto (gravado no READY).
 
@@ -48,6 +50,7 @@ def build_ready_manifest(
     seo_hash = _sha256(canonical_json({k: seo.get(k) for k in ("title", "meta_description", "focus_keyword")}))
     editorial_hash = _sha256(canonical_json(editorial or {})) if editorial is not None else ""
     return {
+        **({"display_title_hash": _sha256(sanitize_title(display_title))} if display_title else {}),
         "post_id": post_id,
         "content_hash": _sha256(content or ""),
         "featured_media": featured_media if isinstance(featured_media, int) and featured_media > 0 else None,
@@ -101,6 +104,11 @@ def current_manifest_hash(
         "editorial_hash": stored.get("editorial_hash", ""),
         "policy_version": stored.get("policy_version", policy_version),
     }
+    if "display_title_hash" in stored:
+        raw_title = post.get("title")
+        if isinstance(raw_title, dict):
+            raw_title = raw_title.get("raw")
+        candidate["display_title_hash"] = _sha256(sanitize_title(raw_title if isinstance(raw_title, str) else ""))
     return manifest_hash(candidate)
 
 

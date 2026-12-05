@@ -1371,6 +1371,26 @@ def _defer_v1_layout_failure(
         return {"deferral_error_code": "post_lock_blocked"}
 
 
+def _prepared_headline_signature(root: Path, batch_id: str, post_id: int, editorial: dict[str, Any]) -> str | None:
+    """Do not let an unbound title proposal write over a WordPress title."""
+    proposed = editorial.get("title")
+    if not isinstance(proposed, str) or not sanitize_title(proposed):
+        return None
+    source = batch_directory(root, batch_id) / f"post-{post_id}.json"
+    try:
+        context = json.loads(source.read_text(encoding="utf-8"))
+    except (FileNotFoundError, ValueError):
+        return None
+    if not isinstance(context, dict) or context.get("post_id") != post_id or context.get("batch_id") != batch_id:
+        return None
+    if (context.get("state") == "partial" or context.get("partial_resume")
+            or (context.get("v1_media_progress") or {}).get("resume_draft")
+            or sanitize_title(proposed) == sanitize_title(context.get("title"))):
+        return None
+    signature = context.get("queue_source_signature")
+    return signature if isinstance(signature, str) and re.fullmatch(r"[0-9a-f]{64}", signature) else None
+
+
 def _apply_editorial_batch(
     client: WordPressClient,
     config: Any,
@@ -1757,6 +1777,7 @@ def _apply_editorial_batch(
 
             result = None
             try:
+                headline_signature = _prepared_headline_signature(root, batch_id, post_id, item["editorial"])
                 result = apply_editorial(
                     client,
                     config,
@@ -1765,6 +1786,7 @@ def _apply_editorial_batch(
                     item["editorial"],
                     media_fallback_candidates=item.get("media_fallback_candidates"),
                     on_work_started=on_work_started if not dry_run else None,
+                    **({"headline_source_signature": headline_signature} if headline_signature else {}),
                     **(
                         {"media_layout_source_signature": item["media_layout_source_signature"]}
                         if item.get("media_layout_source_signature") else {}

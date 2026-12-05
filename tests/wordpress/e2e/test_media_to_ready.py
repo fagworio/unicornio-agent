@@ -2614,9 +2614,61 @@ def test_v1_normalizes_only_original_cover_and_reaches_ready(wordpress_e2e_case,
 
         monkeypatch.setattr(downloader, "urlopen_remote", transport)
         monkeypatch.setattr(case.client, "upload_media", upload)
-        result = workflow.apply_editorial(case.client, config, case.root, post_id, editorial)
-        assert result["status"] == "ready", result
-        after = case.client.get_post(post_id)
+        editorial["title"] = "Hollow Knight Silksong: veja os cenários de Pharloom"
+        prepared = prepare_batch(
+            case.client, config, case.root, [post_id], batch_id="v1-headline-readback",
+        )
+        assert prepared["prepared"] == 1, prepared
+        before = case.client.get_post(post_id)
+        batch = {
+            "schema_version": prepared["schema_version"],
+            "batch_id": prepared["batch_id"],
+            "items": [{"post_id": post_id, "status": "ok", "editorial": editorial}],
+        }
+        original_update = case.client.update_post
+        original_get = case.client.get_post
+        lose_next_title_read = False
+        title_writes = 0
+
+        def update(target, payload):
+            nonlocal lose_next_title_read, title_writes
+            result = original_update(target, payload)
+            if target == post_id and "title" in payload:
+                title_writes += 1
+                assert set(payload).isdisjoint({"slug", "date", "date_gmt", "status"})
+                assert "_hermes_ready_hash" not in payload["meta"]
+                lose_next_title_read = True
+            return result
+
+        def get(target, **kwargs):
+            nonlocal lose_next_title_read
+            result = original_get(target, **kwargs)
+            if target == post_id and lose_next_title_read:
+                lose_next_title_read = False
+                return {**result, "title": before["title"]}
+            return result
+
+        monkeypatch.setattr(case.client, "update_post", update)
+        monkeypatch.setattr(case.client, "get_post", get)
+        first = _apply_editorial_batch(case.client, config, case.root, batch)["posts"][0]
+        assert first["error_code"] == "ready_readback_mismatch", first
+        staged = original_get(post_id)
+        assert staged["title"]["raw"] == editorial["title"]
+        assert staged["status"] == "pending" and staged["meta"]["_hermes_state"] != "ready"
+
+        # Preserve a human edit between staging and recovery; an exact staged
+        # read after restoration finishes without a second title/media write.
+        original_update(post_id, {"title": "Título alterado por um editor"})
+        human = _apply_editorial_batch(case.client, config, case.root, batch)["posts"][0]
+        assert human["error_code"] == "ready_readback_mismatch", human
+        assert original_get(post_id)["title"]["raw"] == "Título alterado por um editor"
+        original_update(post_id, {"title": editorial["title"]})
+        result = _apply_editorial_batch(case.client, config, case.root, batch, compact=False)["posts"][0]
+        assert result["status"] == "ready" and result["final_write_reconciled"], result
+        after = original_get(post_id)
+        assert after["title"]["raw"] == editorial["title"] and title_writes == 1
+        assert after["slug"] == before["slug"] and after["date"] == before["date"]
+        assert after["meta"]["rank_math_title"] == editorial["seo"]["title"]
         normalized = case.client.get_media(after["featured_media"])
         assert observed == [normalized["id"]] and normalized["id"] != cover["id"]
         assert normalized["mime_type"] == "image/webp"

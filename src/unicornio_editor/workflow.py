@@ -621,7 +621,8 @@ def verified_v1_media_progress(
     final_manifest = saved.get("ready_manifest") if saved.get("ready_staged") else None
     if (
         isinstance(final_manifest, dict) and saved["source"] == _v1_progress_source(post)
-        and saved.get("source_title") == _post_title(post) and not saved.get("intents")
+        and ("display_title_hash" in final_manifest or saved.get("source_title") == _post_title(post))
+        and not saved.get("intents")
         and manifest_matches(post, final_manifest, manifest_hash(final_manifest), policy_version=config.policy_version)
     ):
         return {**saved, "finalization_pending": True}
@@ -951,11 +952,14 @@ def _resume_v1_final_write(
     manifest = saved.get("ready_manifest")
     if (
         saved.get("post_id") != post_id or saved.get("source") != _v1_progress_source(post)
-        or saved.get("source_title") != _post_title(post) or not isinstance(manifest, dict)
+        or not isinstance(manifest, dict)
         or saved.get("intents")
     ):
         raise V1PartialResumeError("ready_readback_mismatch", post_id=post_id)
-    if manifest_matches(post, manifest, manifest_hash(manifest), policy_version=config.policy_version):
+    source_title_matches = saved.get("source_title") == _post_title(post)
+    if ("display_title_hash" in manifest or source_title_matches) and manifest_matches(
+        post, manifest, manifest_hash(manifest), policy_version=config.policy_version,
+    ):
         rows = saved.get("rows")
         if not isinstance(rows, list) or not all(
             _v1_progress_record_valid(row) and _verified_v1_progress_asset(client, config, post_id, row)
@@ -968,7 +972,7 @@ def _resume_v1_final_write(
             "wordpress_changed": True, "ready_hash": manifest_hash(manifest),
             "final_write_reconciled": True,
         }
-    if _v1_content_digest(_raw_content(post)) not in (saved.get("bodies") or []):
+    if not source_title_matches or _v1_content_digest(_raw_content(post)) not in (saved.get("bodies") or []):
         raise V1PartialResumeError("ready_readback_mismatch", post_id=post_id)
     return None  # original pending body is intact; normal guarded replay is safe
 
@@ -1129,6 +1133,7 @@ def apply_editorial(
     on_work_started: Callable[[], None] | None = None,
     media_layout_source_signature: str | None = None,
     cover_repair_source_signature: str | None = None,
+    headline_source_signature: str | None = None,
 ) -> dict[str, Any]:
     """Apply an editorial result while exclusively owning the post."""
     assert_post_not_quarantined(root, post_id, operation="apply")
@@ -1144,6 +1149,7 @@ def apply_editorial(
             on_work_started=on_work_started,
             media_layout_source_signature=media_layout_source_signature,
             cover_repair_source_signature=cover_repair_source_signature,
+            headline_source_signature=headline_source_signature,
         )
 
 
@@ -1197,6 +1203,7 @@ def _apply_editorial_unlocked(
     on_work_started: Callable[[], None] | None = None,
     media_layout_source_signature: str | None = None,
     cover_repair_source_signature: str | None = None,
+    headline_source_signature: str | None = None,
 ) -> dict[str, Any]:
     """Preflight completo: valida, resolve, executa mídia, monta conteúdo e
     roda o checklist INTEIRO antes de gravar qualquer coisa no WordPress.
@@ -1211,11 +1218,6 @@ def _apply_editorial_unlocked(
     started_at = time.monotonic()
     post = client.get_post(post_id)
     _require_pending(post)
-    if media_layout_source_signature is not None and (
-        _post_write_guard_signature(post) != media_layout_source_signature
-        or not _is_v1_fresh_media_layout_source(post, root, post_id)
-    ):
-        raise WorkflowError("editorial media layout source changed; prepare the post again")
     resolved = resolve_post_eligibility(post, root)
     if not resolved.is_v2 and resolved.state == STATE_READY:
         saved = _load_partial_manifest(root, post_id).get("v1_media_progress")
@@ -1237,6 +1239,19 @@ def _apply_editorial_unlocked(
             "wordpress_changed": False,
             "idempotent": True,
         }
+    try:
+        eligibility = assert_v1_mutation_allowed(post, root, operation="apply")
+    except RuntimeError as exc:
+        raise WorkflowError(str(exc)) from exc
+    if not config.dry_run:
+        resumed = _resume_v1_final_write(client, config, root, post)
+        if resumed is not None:
+            return resumed
+    if media_layout_source_signature is not None and (
+        _post_write_guard_signature(post) != media_layout_source_signature
+        or not _is_v1_fresh_media_layout_source(post, root, post_id)
+    ):
+        raise WorkflowError("editorial media layout source changed; prepare the post again")
     if cover_repair_source_signature is not None and (
         not config.v1_original_cover_only
         or _post_write_guard_signature(post) != cover_repair_source_signature
@@ -1248,14 +1263,12 @@ def _apply_editorial_unlocked(
             "reason": "conteúdo, capa ou retomada mudou; prepare o post novamente",
             "wordpress_changed": False,
         }
-    try:
-        eligibility = assert_v1_mutation_allowed(post, root, operation="apply")
-    except RuntimeError as exc:
-        raise WorkflowError(str(exc)) from exc
-    if not config.dry_run:
-        resumed = _resume_v1_final_write(client, config, root, post)
-        if resumed is not None:
-            return resumed
+    if headline_source_signature is not None and _post_write_guard_signature(post) != headline_source_signature:
+        return {
+            "post_id": post_id, "status": "retry", "error_code": "headline_source_changed",
+            "reason": "WordPress changed after headline preparation; prepare the current revision",
+            "retryable": True, "wordpress_changed": False,
+        }
     editorial = validate_editorial(
         payload,
         min_confidence=config.min_relevance_confidence,
@@ -1696,10 +1709,16 @@ def _apply_editorial_unlocked(
         content = remove_empty_paragraphs(content)
     if not config.dry_run:
         editorial_with_media = {**editorial_with_media, "cleaned_html": content}
+    revised_title = sanitize_title(editorial.get("title"))
+    display_title = (
+        revised_title if headline_source_signature is not None and revised_title
+        and revised_title != _post_title(post) and state_before.get("state") != STATE_PARTIAL
+        and not (media_progress or {}).get("resume_draft") else None
+    )
     checklist_media_context = _v1_checklist_media_context(
         {
             **editorial_with_media,
-            "title": _post_title(post),
+            "title": display_title or _post_title(post),
             "categories": editorial.get("categories") or post.get("categories") or (),
         },
         content,
@@ -1711,6 +1730,7 @@ def _apply_editorial_unlocked(
     checklist = run_pre_publish_checklist(
         post={
             **post,
+            **({"title": {"raw": display_title}} if display_title is not None else {}),
             "featured_media": (
                 featured_id
                 if featured_id is not None
@@ -2222,9 +2242,11 @@ def _apply_editorial_unlocked(
         original_link=manifest_source,
         editorial=editorial_with_media,
         policy_version=config.policy_version,
+        display_title=display_title,
     )
     update_payload: dict[str, Any] = {
         "content": {"raw": content},
+        **({"title": display_title} if display_title is not None else {}),
         "meta": {
             **seo_meta,
             **build_processing_markers(
@@ -2242,12 +2264,13 @@ def _apply_editorial_unlocked(
     }
     if featured_id:
         update_payload["featured_media"] = featured_id
-    final_readback = progress_writes is not None and bool(progress_writes.record["rows"])
+    final_readback = progress_writes is not None and bool(progress_writes.record["rows"] or display_title)
+    staged = final_readback and (media_progress is not None or display_title is not None)
     if final_readback:
         assert progress_writes is not None
-        progress_writes.record.update(ready_manifest=manifest, ready_staged=media_progress is not None)
+        progress_writes.record.update(ready_manifest=manifest, ready_staged=staged)
         progress_writes.save()
-    if final_readback and media_progress is not None:
+    if staged:
         staged_payload = {
             **update_payload,
             "meta": {**seo_meta, **build_processing_markers(

@@ -319,6 +319,54 @@ def test_confirmed_staging_finishes_ready_without_reacquisition(case):
     assert not (root / "backups/42/editorial.partial.json").exists()
 
 
+def test_headline_staging_keeps_human_title_and_confirms_exact_recovery(case):
+    client, config, root, post, editorial, staged, _ = case
+    post["title"] = {"raw": "Hollow Knight Silksong em Pharloom"}
+    original_signature = wf._post_write_guard_signature(post)
+    progress = wf._V1MediaProgress(client, config, root, post, editorial, None)
+    staged(101, progress)
+    revised_title = "Hollow Knight Silksong: caminhos e combates de Pharloom"
+    final = "<p>Conteúdo editorial confirmado em duas etapas.</p>"
+    manifest = wf.build_ready_manifest(
+        post_id=42, content=final, featured_media=7, seo=editorial["seo"],
+        original_link=wf._original_link(post), editorial=editorial, policy_version=config.policy_version,
+        display_title=revised_title,
+    )
+    progress.record.update(ready_manifest=manifest, ready_staged=True)
+    progress.save()
+    sidecar = root / "backups/42/editorial.partial.json"
+    previous = sidecar.read_bytes()
+    post["content"]["raw"] = final
+    post["featured_media"] = 7
+    post["meta"].update(wf.build_meta(editorial["seo"]))
+
+    post["title"]["raw"] = "Título revisto pelo editor"
+    with pytest.raises(wf.V1PartialResumeError, match="ready_readback_mismatch"):
+        wf.apply_editorial(client, config, root, 42, editorial, headline_source_signature=original_signature)
+    assert not client.updated and sidecar.read_bytes() == previous
+
+    post["title"]["raw"] = revised_title
+    assert wf.verified_v1_media_progress(client, config, root, post)["finalization_pending"]
+    result = wf.apply_editorial(client, config, root, 42, editorial, headline_source_signature=original_signature)
+    assert result["status"] == "ready" and result["final_write_reconciled"]
+    assert len(client.updated) == 1 and set(client.updated[0][1]) == {"meta"}
+    assert wf.apply_editorial(client, config, root, 42, editorial, headline_source_signature=original_signature)["status"] == "noop"
+    assert len(client.updated) == 1
+
+
+def test_headline_proposal_does_not_overwrite_title_edited_after_prepare(case):
+    client, config, root, post, editorial, _, _ = case
+    post["title"] = {"raw": "Hollow Knight Silksong em Pharloom"}
+    signature = wf._post_write_guard_signature(post)
+    post["title"]["raw"] = "Título revisto pelo editor"
+    result = wf.apply_editorial(
+        client, config, root, 42, {**editorial, "title": "Proposta antiga"}, headline_source_signature=signature,
+    )
+    assert result["status"] == "retry" and result["error_code"] == "headline_source_changed"
+    assert result["wordpress_changed"] is False and not client.updated
+    assert post["title"]["raw"] == "Título revisto pelo editor"
+
+
 @pytest.fixture
 def partial_with_non_game_subject(case):
     client, config, root, post, editorial, staged, _ = case
