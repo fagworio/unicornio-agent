@@ -1463,3 +1463,43 @@ def test_v1_same_pixels_reuse_only_conclusive_negative_in_same_post(tmp_path, mo
         )
         assert (result["status"], result["reason_code"]) == ("rejected", "subject_mismatch")
     assert calls == ["low", "low"]
+
+
+@pytest.mark.parametrize("outage", ["provider", "inconclusive", "deadline", "quota"])
+def test_post_validation_recovery_does_not_start_without_viable_vision(
+    tmp_path, monkeypatch, media_case, outage,
+):
+    import time
+    from dataclasses import replace
+
+    from unicornio_editor import workflow as wf
+
+    config, _ = media_case
+    if outage == "quota":
+        config = replace(config, vision_max_low=0)
+    deadline = time.monotonic() + (-1 if outage == "deadline" else 30)
+    if outage == "deadline":
+        def download(*args, **kwargs):
+            raise wf.MediaDownloadError("HTTP 404")
+        monkeypatch.setattr(wf, "download_image", download)
+
+    def provider(**kwargs):
+        if outage == "provider":
+            raise vision_gate.VisionGateError("Vision temporarily unavailable")
+        return {"status": "UNCERTAIN", "confidence": 0.5, "visual_type": "screenshot"}
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("recovery must not search or upload during temporary verification failure")
+
+    monkeypatch.setattr(vision_gate, "_call_vision", provider)
+    monkeypatch.setattr(search, "search_web_images_batch", unexpected)
+    monkeypatch.setattr(wf, "upload_image", unexpected)
+    rows, _, _ = wf._execute_media_plan(
+        _generic_editorial(), config, object(), tmp_path, v1_visual_fallback=True,
+        post_validation_media_query="videogame imagens oficiais", v1_vision_deadline=deadline,
+    )
+    assert not any(row.get("media_id") for row in rows)
+    assert rows[0]["reason_code"] == {
+        "provider": "vision_provider_error", "inconclusive": "vision_inconclusive",
+        "deadline": "candidate_asset_unavailable", "quota": "vision_budget_exhausted",
+    }[outage]

@@ -2136,6 +2136,15 @@ def test_v1_media_retry_fills_one_of_six_without_reuploading_approved_media(
     )
 
 
+def test_v1_media_retry_recovers_after_final_candidate_failure(wordpress_e2e_case, monkeypatch):
+    scenario = "v1_media_retry_after_validation"
+    _v1_mixed_rework_resume(
+        wordpress_e2e_case, monkeypatch, fixture_prefix=scenario,
+        required=6, retained_inline=5, paragraphs=36, observation=scenario,
+        supplemental_search=True, post_validation_search=True,
+    )
+
+
 def test_v1_stale_partial_quota_recomputes_two_of_four_and_reaches_ready(wordpress_e2e_case, monkeypatch):
     _v1_mixed_rework_resume(
         wordpress_e2e_case, monkeypatch, fixture_prefix="v1_stale_partial_quota",
@@ -2147,7 +2156,7 @@ def test_v1_stale_partial_quota_recomputes_two_of_four_and_reaches_ready(wordpre
 def _v1_mixed_rework_resume(
     case, monkeypatch, *, fixture_prefix, required, retained_inline, paragraphs, observation,
     cover_shadow=False, stale_partial_quota=False, padded_revised_seo=False, resume_identity=False,
-    supplemental_search=False,
+    supplemental_search=False, post_validation_search=False,
 ):
     """Real WP writes and readback; local deterministic image and video evidence."""
     from dataclasses import replace
@@ -2219,11 +2228,13 @@ def _v1_mixed_rework_resume(
                 "credit_text": "Crédito: E2E Artist.",
             }
 
-        def batch(batch_id, *items):
+        def batch(batch_id, *items, assembled_items=None):
             monkeypatch.setenv("HERMES_SESSION_ID", batch_id)
             return _apply_editorial_batch(case.client, config, case.root, {
                 "batch_id": batch_id, "schema_version": 1,
-                "items": [{"post_id": i, "editorial": editorial} for i, editorial in items],
+                "items": assembled_items if assembled_items is not None else [
+                    {"post_id": i, "editorial": editorial} for i, editorial in items
+                ],
             }, dry_run=False, compact=False)["posts"]
 
         uploads = []
@@ -2371,13 +2382,20 @@ def _v1_mixed_rework_resume(
             retained_source = saved_rows[0]["direct_image_url"]
             assert retained_source in request["excluded_direct_image_urls"]
             new_source = plan(retry_index)["direct_image_url"]
+            # The alternate case presents a different URL with identical
+            # artwork; discovery is provisional and APPLY rejects the pixels.
+            if post_validation_search:
+                source.images["mirrored-retained.png"] = source.images["controlled-10.png"]
+            primary_source = (
+                f"{source.base_url}/images/mirrored-retained.png" if post_validation_search else retained_source
+            )
 
             def controlled_search(queries, *, limit, accept=None, **_kwargs):
                 rows = []
                 for query in queries:
                     assert query in (main_query, second_query), query
                     search_calls.append((query, limit))
-                    image_url = retained_source if query == main_query else new_source
+                    image_url = primary_source if query == main_query else new_source
                     candidate = {
                         **plan(retry_index),
                         "candidate_id": "retained-source" if query == main_query else "new-source",
@@ -2405,10 +2423,15 @@ def _v1_mixed_rework_resume(
                 case.client, config, case.root,
                 load_media_resolve_batch(manifests / "media.input.json"), full=True,
             )
-            assert [query for query, _limit in search_calls] == [main_query, second_query]
-            assert search_calls[1][1] == deficit == 1
+            assert [query for query, _limit in search_calls] == (
+                [main_query] if post_validation_search else [main_query, second_query]
+            )
+            if not post_validation_search:
+                assert search_calls[1][1] == deficit == 1
             assert manifest_path.is_file()
-            assert [item["url"] for item in discovery["posts"][0]["candidates"]] == [new_source]
+            assert [item["url"] for item in discovery["posts"][0]["candidates"]] == [
+                primary_source if post_validation_search else new_source
+            ]
             assert before_discovery == _snapshot(case.client.get_post(first_id))
             assert len(uploads) == uploads_before
         else:
@@ -2432,7 +2455,15 @@ def _v1_mixed_rework_resume(
         revised = resolved["items"][0]["editorial"]
         if padded_revised_seo:
             revised = {**revised, "seo": {key: f"  {value}  " for key, value in revised["seo"].items()}}
-        second = batch("mixed-resume", (first_id, revised))[0]
+        if post_validation_search:
+            assert resolved["items"][0]["post_validation_media_query"] == second_query
+            second = batch("mixed-resume", assembled_items=resolved["items"])[0]
+            assert [query for query, _limit in search_calls] == [main_query, second_query]
+            assert search_calls[1][1] == deficit == 1
+            assert sum(url == primary_source for url in source_downloads) >= 1
+        else:
+            assert "post_validation_media_query" not in resolved["items"][0]
+            second = batch("mixed-resume", (first_id, revised))[0]
         assert second["status"] == "ready", second
         assert len(uploads) - uploads_before == deficit
         assert {url: source_downloads.count(url) for url in old_downloads} == old_downloads

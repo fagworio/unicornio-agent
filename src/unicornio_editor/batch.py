@@ -931,6 +931,7 @@ def merge_media_manifest_into_editorial(
     }
     for raw_item in batch.get("items") or []:
         item = dict(raw_item)
+        item.pop("post_validation_media_query", None)
         if item.get("media_assembly_error"):
             merged_items.append(item)
             continue
@@ -1129,6 +1130,24 @@ def merge_media_manifest_into_editorial(
                     raise BatchError(f"post {post_id} sem slots seguros para media_plan: {exc}") from exc
             editorial["media_plan"] = [*featured_rows, *inline]
             item["editorial"] = editorial
+            search = media_row.get("search")
+            # Only the ordinary V1 retry with a known discovery history can
+            # spend the unused complementary query during apply.
+            if (
+                retained and inline and subject and not featured_required
+                and media_source_policy == "credit_only"
+                and isinstance(search, dict) and search.get("queries_attempted") == 1
+                and not search.get("recovery")
+                and len(split_game_names(editorial.get("game_name"))) <= 1
+                and _is_v1_ordinary_layout(
+                    editorial["cleaned_html"], editorial.get("categories") or item.get("source_post_categories") or (),
+                    str(item.get("source_post_title") or ""),
+                    str((editorial.get("seo") or {}).get("title") or editorial.get("title") or ""),
+                )
+            ):
+                recovery_query = f"{subject[:180]} imagens oficiais"
+                if recovery_query.casefold() != query.casefold():
+                    item["post_validation_media_query"] = recovery_query
             if fallbacks:
                 item["media_fallback_candidates"] = fallbacks
                 report["fallback_candidates"] += len(fallbacks)

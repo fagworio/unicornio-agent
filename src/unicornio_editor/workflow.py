@@ -1130,6 +1130,7 @@ def apply_editorial(
     payload: dict[str, Any],
     *,
     media_fallback_candidates: list[dict[str, Any]] | None = None,
+    post_validation_media_query: str = "",
     on_work_started: Callable[[], None] | None = None,
     media_layout_source_signature: str | None = None,
     cover_repair_source_signature: str | None = None,
@@ -1146,6 +1147,7 @@ def apply_editorial(
             post_id,
             payload,
             media_fallback_candidates=media_fallback_candidates,
+            post_validation_media_query=post_validation_media_query,
             on_work_started=on_work_started,
             media_layout_source_signature=media_layout_source_signature,
             cover_repair_source_signature=cover_repair_source_signature,
@@ -1200,6 +1202,7 @@ def _apply_editorial_unlocked(
     payload: dict[str, Any],
     *,
     media_fallback_candidates: list[dict[str, Any]] | None = None,
+    post_validation_media_query: str = "",
     on_work_started: Callable[[], None] | None = None,
     media_layout_source_signature: str | None = None,
     cover_repair_source_signature: str | None = None,
@@ -1596,6 +1599,10 @@ def _apply_editorial_unlocked(
         ordinary_game_slots=ordinary_slots,
         post_title=_post_title(post) or "",
         media_fallback_candidates=media_fallback_candidates,
+        post_validation_media_query=(
+            post_validation_media_query if prior_media and ordinary_slots is None
+            and not _v1_is_listicle(post, editorial, editorial["cleaned_html"]) else ""
+        ),
         v1_visual_fallback=True,
         post_categories=post.get("categories") or (),
         **({"before_upload": progress_writes.begin, "on_accepted": progress_writes.accepted,
@@ -3935,6 +3942,7 @@ def _execute_media_plan(
     before_upload: Callable[[dict[str, Any]], str] | None = None,
     upload_rejected: Callable[[str], None] | None = None,
     media_fallback_candidates: list[dict[str, Any]] | None = None,
+    post_validation_media_query: str = "",
     v1_visual_fallback: bool = False,
     post_categories: Any = (),
     v1_vision_deadline: float | None = None,
@@ -4260,7 +4268,9 @@ def _execute_media_plan(
                     visual_baseline_unavailable = True
                     append_telemetry(root, "visual_identity_baseline_unavailable", post_id=post_id, media_id=row.get("media_id"), error=type(exc).__name__)
 
-            def _process_item(pair: tuple[int, dict[str, Any]]) -> tuple[int, dict[str, Any]]:
+            def _process_item(
+                pair: tuple[int, dict[str, Any]], *, recovery: bool = False,
+            ) -> tuple[int, dict[str, Any]]:
                 position, item = pair
                 from .media.text import credit_text_with_source_site
 
@@ -4307,7 +4317,9 @@ def _execute_media_plan(
                     source = download_image(
                         str(download_url),
                         tmp / f"source_{position}{suffix}",
-                        max_attempts=config.max_source_retries + 1,
+                        max_attempts=1 if recovery else config.max_source_retries + 1,
+                        **({"timeout": max(0.1, min(config.http_timeout, fallback_vision_deadline - time.monotonic()))}
+                           if recovery and fallback_vision_deadline is not None else {}),
                         url_policy="enforce" if needs_pixels else config.remote_url_policy,
                         audit=lambda finding: append_telemetry(
                             root, "remote_url_audit", url_domain=diagnostic_url_domain(finding.url), reason=finding.reason
@@ -4885,6 +4897,11 @@ def _execute_media_plan(
                     "visual_verification": visual_record,
                     **({"vision_evidence": vision_evidence_record} if vision_evidence_record else {}),
                 }
+                if recovery and fallback_vision_deadline is not None and time.monotonic() >= fallback_vision_deadline:
+                    return position, {
+                        "paragraph_index": item["paragraph_index"], "status": "deferred",
+                        "reason_code": "vision_budget_exhausted", "detail": "janela complementar de mídia encerrada",
+                    }
                 token = before_upload(accepted_result) if before_upload is not None else None
                 try:
                     media = upload_image(client, webp, {**evidence, "_v1_upload_token": token} if token else evidence)
@@ -5025,13 +5042,18 @@ def _execute_media_plan(
                 # role/ALT are copied from the failed slot before validation.
                 return True
 
-            for position in sorted(outcomes):
+            def _try_fallbacks(position: int, *, recovery: bool = False) -> None:
                 primary_result = outcomes[position]
                 if not _fallback_is_candidate_specific(primary_result):
-                    continue
+                    return
                 slot = plan[position]
                 tried = 0
                 while True:
+                    if recovery and (
+                        fallback_vision_remaining <= 0 or fallback_vision_deadline is None
+                        or fallback_vision_deadline - time.monotonic() < 1
+                    ):
+                        break
                     candidate_index = next(
                         (
                             index for index, candidate in enumerate(fallback_queue)
@@ -5054,6 +5076,8 @@ def _execute_media_plan(
                     fallback_item["placement"] = slot.get("placement")
                     fallback_item["is_featured"] = bool(slot.get("is_featured"))
                     fallback_item["role"] = "featured" if fallback_item["is_featured"] else "inline"
+                    if recovery:
+                        fallback_item["search_query"] = post_validation_media_query
                     subject = str(slot.get("subject") or editorial.get("game_name") or "imagem")
                     role_label = "imagem principal" if fallback_item["is_featured"] else "imagem de apoio"
                     fallback_item["alt_text"] = f"{subject} - {role_label}"[:160]
@@ -5071,7 +5095,7 @@ def _execute_media_plan(
 
                     _funnel("fallback", "attempted", fallback_item, position)
                     try:
-                        _, fallback_result = _process_item((position, fallback_item))
+                        _, fallback_result = _process_item((position, fallback_item), recovery=recovery)
                     except Exception as exc:  # noqa: BLE001 - candidate-scoped fallback
                         if (on_accepted is not None and position in confirmed_uploads) or (
                             v1_visual_fallback and config.media_source_policy == "credit_only"
@@ -5099,7 +5123,10 @@ def _execute_media_plan(
                         position,
                         str(fallback_result.get("reason_code") or fallback_result.get("detail") or "rejected"),
                     )
-                    if _is_deferred_media_verification(fallback_result):
+                    if _is_deferred_media_verification(fallback_result) or (
+                        post_validation_media_query and not slot.get("is_featured")
+                        and fallback_result.get("status") == "inconclusive"
+                    ):
                         # The primary rejection is already audited. This slot
                         # is not exhausted while a viable reserve still needs
                         # verification; reporting the primary would burn retry.
@@ -5112,7 +5139,96 @@ def _execute_media_plan(
                     if not _fallback_is_candidate_specific(fallback_result):
                         break
                 if tried and outcomes[position] is primary_result:
-                    outcomes[position] = {**primary_result, "fallback_candidates_tried": tried}
+                    outcomes[position] = {
+                        **primary_result,
+                        "fallback_candidates_tried": int(primary_result.get("fallback_candidates_tried") or 0) + tried,
+                    }
+
+            for position in sorted(outcomes):
+                _try_fallbacks(position)
+
+            if post_validation_media_query and v1_visual_fallback and config.media_source_policy == "credit_only":
+                # Only failed slots with a conclusive, candidate-specific
+                # outcome qualify. Deferred vision and ambiguous uploads are
+                # owned by the existing partial/journal path.
+                inline_slots = [position for position in outcomes if not plan[position].get("is_featured")]
+                missing_before = sum(not outcomes[position].get("media_id") for position in inline_slots)
+                missing = [
+                    position for position, result in sorted(outcomes.items())
+                    if not plan[position].get("is_featured") and not plan[position].get("item_identity")
+                    and not plan[position].get("target_id")
+                    and _fallback_is_candidate_specific(result)
+                    and result.get("status") != "inconclusive"
+                    and not _is_deferred_media_verification(result)
+                ]
+                time_left = (
+                    fallback_vision_deadline - time.monotonic()
+                    if fallback_vision_deadline is not None else 0.0
+                )
+                reason = (
+                    "no_confirmed_deficit" if not missing else
+                    "budget_exhausted" if time_left < 2 or fallback_vision_remaining <= 0 else
+                    "vision_unavailable" if not config.vision_enabled or fallback_vision_counts["unavailable"] else
+                    "upload_not_confirmed" if any(row.get("failure_stage") == "upload" and not row.get("media_id")
+                                                  for row in outcomes.values()) else
+                    ""
+                )
+                requested = 0
+                distinct_candidates = 0
+                if not reason:
+                    from .batch import _media_manifest_candidate
+                    from .media.search import search_web_images_batch
+
+                    # Use the same per-post deadline and remaining Vision
+                    # quota, rather than opening a new media budget.
+                    requested = min(3, len(missing), fallback_vision_remaining)
+                    late_window = min(15.0, time_left)
+                    fallback_vision_deadline = time.monotonic() + late_window
+                    seconds = late_window / 2
+                    known_urls = {
+                        _canonical_image_url(url)
+                        for row in [*plan, *fallback_queue, *(previous_inline_visual_assets or [])]
+                        for url in (row.get("direct_image_url"), row.get("media_url"))
+                        if isinstance(url, str) and url
+                    }
+                    try:
+                        [found] = search_web_images_batch(
+                            [post_validation_media_query], limit=requested,
+                            timeout=min(config.http_timeout, seconds), budget_seconds=seconds,
+                        )
+                    except (OSError, ValueError):
+                        found = {"completion_reason": "INCOMPLETE_PROVIDER"}
+                    reason = str(found.get("completion_reason") or "INCOMPLETE_PROVIDER")
+                    used_fallbacks = set()
+                    fallback_queue = []
+                    for candidate in found.get("candidates") or []:
+                        if not isinstance(candidate, dict) or not candidate.get("usable"):
+                            continue
+                        url = str(candidate.get("direct_image_url") or candidate.get("url") or "")
+                        key = _canonical_image_url(url)
+                        if not key or key in known_urls:
+                            continue
+                        projected = _media_manifest_candidate(
+                            {"direct_image_url": url}, subject=_index_subject(plan[missing[0]]),
+                            query=post_validation_media_query, post_id=post_id or 0,
+                            index=len(fallback_queue), featured=False, media_source_policy="credit_only",
+                        )
+                        if projected is not None:
+                            known_urls.add(key)
+                            projected["candidate_id"] = f"recovery-{hashlib.sha256(url.encode()).hexdigest()[:20]}"
+                            fallback_queue.append(projected)
+                            if len(fallback_queue) >= requested:
+                                break
+                    distinct_candidates = len(fallback_queue)
+                    for position in missing:
+                        _try_fallbacks(position, recovery=True)
+                append_telemetry(
+                    root, "media_post_validation_recovery", post_id=post_id, attempt_id=media_attempt_id,
+                    missing_before=missing_before,
+                    missing_after=sum(not outcomes[position].get("media_id") for position in inline_slots),
+                    replaceable_slots=len(missing), requested=requested,
+                    distinct_candidates=distinct_candidates, completion_reason=reason,
+                )
 
     # Reconstrói results na ordem do plano (paragrafos), rejeitados e
     # processados intercalados como antes.

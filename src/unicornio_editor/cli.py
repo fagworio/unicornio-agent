@@ -1785,6 +1785,8 @@ def _apply_editorial_batch(
                     post_id,
                     item["editorial"],
                     media_fallback_candidates=item.get("media_fallback_candidates"),
+                    **({"post_validation_media_query": item["post_validation_media_query"]}
+                       if item.get("post_validation_media_query") else {}),
                     on_work_started=on_work_started if not dry_run else None,
                     **({"headline_source_signature": headline_signature} if headline_signature else {}),
                     **(
