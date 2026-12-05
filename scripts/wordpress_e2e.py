@@ -60,6 +60,7 @@ SCENARIOS = (
     "test_v1_partial_subject_default_reuses_four_and_reaches_ready",
     "test_v1_stale_partial_quota_recomputes_two_of_four_and_reaches_ready",
     "test_v1_media_retry_fills_one_of_six_without_reuploading_approved_media",
+    "test_v1_media_retry_recovers_after_final_candidate_failure",
 )
 SCENARIO_OPERATIONS = {
     "v1_cover_duplicate_repair_fills_one_slot_and_preserves_sibling": ["v1_cover_repeat_repair"],
