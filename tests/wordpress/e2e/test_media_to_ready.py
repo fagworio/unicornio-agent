@@ -2563,6 +2563,10 @@ def test_v1_normalizes_only_original_cover_and_reaches_ready(wordpress_e2e_case,
         )
         case.client.update_post(post_id, {
             "title": editorial["seo"]["title"],
+            # Pending fixtures without an explicit GMT date get a moving
+            # default date from WordPress when edited. Pin an imported date.
+            "date_gmt": "2026-01-02T14:00:00",
+            "slug": "original-imported-cover-ready",
             "meta": {"original_link": f"{source.base_url}/article", "_hermes_state": "new"},
         })
         cover_file = case.root / "generic-imported-cover.jpg"
@@ -2633,9 +2637,10 @@ def test_v1_normalizes_only_original_cover_and_reaches_ready(wordpress_e2e_case,
         def update(target, payload):
             nonlocal lose_next_title_read, title_writes
             result = original_update(target, payload)
+            if target == post_id:
+                assert set(payload).isdisjoint({"slug", "date", "date_gmt", "status"})
             if target == post_id and "title" in payload:
                 title_writes += 1
-                assert set(payload).isdisjoint({"slug", "date", "date_gmt", "status"})
                 assert "_hermes_ready_hash" not in payload["meta"]
                 lose_next_title_read = True
             return result
@@ -2667,7 +2672,9 @@ def test_v1_normalizes_only_original_cover_and_reaches_ready(wordpress_e2e_case,
         assert result["status"] == "ready" and result["final_write_reconciled"], result
         after = original_get(post_id)
         assert after["title"]["raw"] == editorial["title"] and title_writes == 1
-        assert after["slug"] == before["slug"] and after["date"] == before["date"]
+        assert before["slug"] == after["slug"] == "original-imported-cover-ready"
+        assert before["date_gmt"] == after["date_gmt"] == "2026-01-02T14:00:00"
+        assert after["date"] == before["date"]
         assert after["meta"]["rank_math_title"] == editorial["seo"]["title"]
         normalized = case.client.get_media(after["featured_media"])
         assert observed == [normalized["id"]] and normalized["id"] != cover["id"]
