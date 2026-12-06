@@ -1206,6 +1206,7 @@ def _compact_apply(result: dict) -> dict:
             "state_changed": bool(result.get("state_changed", True)),
             "content_changed": bool(result.get("content_changed", False)),
             "wordpress_changed": bool(result.get("wordpress_changed")),
+            **({"effects": result["effects"]} if "effects" in result else {}),
             "partial": partial_compact,
             "processing_passes": result.get("processing_passes", 0),
             "no_progress_attempts": result.get("no_progress_attempts", 0),
@@ -1496,7 +1497,7 @@ def _apply_editorial_batch(
                             work_started = False
 
                             def on_uncertain_work_started() -> None:
-                                nonlocal work_started
+                                nonlocal work_started, attempt_path
                                 retry_lock.assert_owned()
                                 committed, _ = session_budget.commit_touch(
                                     root, post_id, config, owner_id=owner_id
@@ -1761,6 +1762,8 @@ def _apply_editorial_batch(
                 break
 
             work_started = False
+            attempt_started_at = time.monotonic()
+            attempt_path = None
 
             def on_work_started() -> None:
                 nonlocal work_started
@@ -1774,6 +1777,15 @@ def _apply_editorial_batch(
                         "session budget reservation could not be committed by its owner"
                     )
                 work_started = True
+                # Keep each attempt separate from apply.latest.json: killing
+                # the process must not leave an earlier success as its receipt.
+                from uuid import uuid4
+
+                attempt_path = batch_directory(root, batch_id) / f"apply-{post_id}-{uuid4().hex}.json"
+                _write_audit(attempt_path, {
+                    "batch_id": batch_id, "post_id": post_id, "status": "in_progress",
+                    "effects_unknown": True, "started_at_unix": time.time(),
+                })
 
             result = None
             try:
@@ -1800,6 +1812,15 @@ def _apply_editorial_batch(
                 )
                 audit = root / "backups" / str(post_id) / "apply.latest.json"
                 _write_audit(audit, {**result, "batch_id": batch_id})
+                if attempt_path is not None:
+                    _write_audit(attempt_path, {
+                        "batch_id": batch_id, "post_id": post_id, "status": "returned",
+                        "result_status": result.get("status"),
+                        "wordpress_changed": result.get("wordpress_changed"),
+                        "effects": result.get("effects"),
+                        "effects_unknown": result.get("error_code") == "retained_media_upload_uncertain",
+                        "duration_ms": round((time.monotonic() - attempt_started_at) * 1000),
+                    })
                 if not result.get("dry_run") and result.get("status") == "ready":
                     session_budget.record_ready(root, config)
                 outcomes.append(_compact_apply(result) if compact else result)
@@ -1856,7 +1877,8 @@ def _apply_editorial_batch(
                         {
                             "post_id": post_id,
                             "status": "error",
-                            "wordpress_changed": False,
+                            "wordpress_changed": None if work_started else False,
+                            **({"effects_unknown": True} if work_started else {}),
                             "error": str(exc)[:240],
                         }
                     )
@@ -6238,6 +6260,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             payload.update({
                 "error_code": exc.failure_class,
                 "retryable": exc.retryable,
+                **exc.diagnostic,
             })
             if exc.http_status is not None:
                 payload["status_code"] = exc.http_status

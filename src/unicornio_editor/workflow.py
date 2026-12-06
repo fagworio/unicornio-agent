@@ -1600,7 +1600,9 @@ def _apply_editorial_unlocked(
         post_title=_post_title(post) or "",
         media_fallback_candidates=media_fallback_candidates,
         post_validation_media_query=(
-            post_validation_media_query if prior_media and ordinary_slots is None
+            post_validation_media_query
+            if (prior_media or _is_v1_fresh_media_layout_source(post, root, post_id))
+            and ordinary_slots is None
             and not _v1_is_listicle(post, editorial, editorial["cleaned_html"]) else ""
         ),
         v1_visual_fallback=True,
@@ -2005,7 +2007,10 @@ def _apply_editorial_unlocked(
                     no_progress_attempts=no_progress,
                 )
                 return {
-                    "post_id": post_id, "wordpress_changed": False, "dry_run": False,
+                    "post_id": post_id, "wordpress_changed": True, "dry_run": False,
+                    "effects": {"content_written": False, "meta_written": True,
+                                "media_uploaded": sum(row.get("uploaded") is True for row in media_results),
+                                "ready_committed": False, "effects_unknown": False},
                     "status": "partial" if partial_state == STATE_PARTIAL else "awaiting_human",
                     "trailer_search_status": trailer_status,
                     "state": partial_state, "attempts": state_info["attempts"],
@@ -4932,7 +4937,7 @@ def _execute_media_plan(
                         "recoverable": True,
                         "detail": "upload returned incomplete media identity",
                     }
-                accepted_result.update(media_id=media_id, media_url=media_url)
+                accepted_result.update(media_id=media_id, media_url=media_url, uploaded=True)
                 if token:
                     accepted_result["upload_token"] = token
 
@@ -4969,7 +4974,7 @@ def _execute_media_plan(
                                          post_id=post_id, error=str(exc)[:200])
                     except Exception:  # noqa: BLE001
                         pass
-                _funnel("upload", "passed", item, position)
+                _funnel("upload", "passed", item, position, media_id=int(media_id))
                 if identity.sha256:
                     visual_baseline.append({**identity.to_dict(), "media_id": int(media_id), "media_url": str(media_url), "local_path": str(webp)})
                 if final_phash:

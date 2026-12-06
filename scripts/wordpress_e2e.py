@@ -61,8 +61,10 @@ SCENARIOS = (
     "test_v1_stale_partial_quota_recomputes_two_of_four_and_reaches_ready",
     "test_v1_media_retry_fills_one_of_six_without_reuploading_approved_media",
     "test_v1_media_retry_recovers_after_final_candidate_failure",
+    "test_v1_fresh_media_recovers_after_visual_rejection",
 )
 SCENARIO_OPERATIONS = {
+    "v1_fresh_media_recovers_after_visual_rejection": ["v1_fresh_media_recovery"],
     "v1_cover_duplicate_repair_fills_one_slot_and_preserves_sibling": ["v1_cover_repeat_repair"],
     "v1_media_retry_fills_one_of_six_without_reuploading_approved_media": ["v1_media_retry_five_to_six"],
     "v1_media_retry_recovers_after_final_candidate_failure": ["v1_media_retry_after_validation"],
@@ -135,6 +137,7 @@ POST_FIXTURES = {
     "media_ready": ("pending", False),
     "media_pipeline_ready": ("pending", False),
     "credit_only_media_ready": ("pending", False),
+    "v1_fresh_media_recovery": ("pending", False),
     "v1_publisher_corrupt_work_state": ("pending", False),
     "v1_publisher_no_ready_state": ("pending", False),
     "v1_batch_deferred_sibling": ("pending", False),

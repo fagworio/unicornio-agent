@@ -188,7 +188,8 @@ class ControlledSource:
                                 data = base64.b64decode(asset.split(",", 1)[1], validate=True)
                                 owner.vision_pixel_hashes.append(hashlib.sha256(data).hexdigest())
                     answer = {
-                        "status": "MATCH", "confidence": subject_confidence, "visual_type": "key_art",
+                        "status": "UNRELATED" if getattr(owner, "vision_unrelated", False) else "MATCH",
+                        "confidence": subject_confidence, "visual_type": "key_art",
                         "relation": "direct", "editorial_fit": "suitable", "role_fit": "suitable",
                         "reason": "controlled E2E image represents the stated subject",
                     }
@@ -2877,3 +2878,99 @@ def test_v1_cover_duplicate_repair_fills_one_slot_and_preserves_sibling(wordpres
             "cover_id": cover["id"], "vision_calls": len(source.vision_pixel_hashes),
             "stale_sibling_unchanged": True, "replay": "noop", "after": _snapshot(after),
         })
+
+
+def test_v1_fresh_media_recovers_after_visual_rejection(wordpress_e2e_case, monkeypatch):
+    from dataclasses import replace
+    from unicornio_editor import workflow
+    from unicornio_editor.batch import normalize_batch_editorial_copy
+    from unicornio_editor.manifest import manifest_matches, parse_manifest
+    from unicornio_editor.media import search
+    from unicornio_editor.media.relevance import iter_content_images
+
+    case = wordpress_e2e_case
+    post_id = case.post_id("v1_fresh_media_recovery")
+    with ControlledSource() as source:
+        config = replace(
+            _automatic_pipeline_config(case, source, post_id, media_source_policy="credit_only"),
+            v1_original_cover_only=True,
+        )
+        editorial = _automatic_pipeline_editorial()
+        cover = case.root / "fresh-original.webp"
+        with Image.open(io.BytesIO(_artwork(19))) as image:
+            image.resize((1280, 720)).save(cover, format="WEBP")
+        cover_id = case.client.upload_media(str(cover), filename=cover.name, title="Imported cover")["id"]
+        case.client.update_post(post_id, {
+            "title": editorial["seo"]["title"], "content": {"raw": editorial["cleaned_html"]},
+            "featured_media": cover_id,
+            "meta": {"_hermes_state": "new", "original_link": f"{source.base_url}/article"},
+        })
+        _persist_audited_trailer_absence(case.root, editorial)
+        monkeypatch.setattr(workflow, "find_game_trailer_with_status",
+                            lambda *_a, **_kw: (None, "official_not_found"))
+        for i in range(10, 14):
+            source.images[f"fresh-{i}.png"] = _artwork(i)
+
+        def asset(i):
+            return {
+                "candidate_id": f"fresh-{i}", "usable": True, "verdict": "vision_pending",
+                "direct_image_url": f"{source.base_url}/images/fresh-{i}.png",
+            }
+
+        batch_id = "fresh-recovery"
+        assert prepare_batch(case.client, config, case.root, [post_id], batch_id=batch_id)["prepared"] == 1
+        editorial["cleaned_html"] = "<p>&nbsp;</p>" + editorial["cleaned_html"]
+        item = {"post_id": post_id, "status": "ok", "editorial": editorial}
+        normalize_batch_editorial_copy({"batch_id": batch_id, "results": [item]}, case.root)
+        assert "empty_paragraphs_removed" in item["normalizations"]
+        assert not editorial["cleaned_html"].startswith("<p>&nbsp;</p>")
+        request = build_media_resolve_batch_input({
+            "batch_id": batch_id, "results": [item],
+        }, case.root)["posts"][0]
+        assert request["needed"] == request["inline_deficit"] == 2
+        assert not request["featured_required"] and not request["existing_media_ids"]
+        directory = case.root / "work" / "batches" / batch_id
+        media_manifest = directory / "media.manifest.json"
+        media_manifest.write_text(json.dumps({
+            "batch_id": batch_id, "schema_version": 1,
+            "posts": [{**request, "candidates": [asset(10), asset(11)],
+                       "search": {"queries_attempted": 1}}],
+        }))
+        defaulted = resolve_batch_editorial_defaults(case.client, {
+            "batch_id": batch_id, "schema_version": 1, "items": [item],
+        }, root=case.root, config=config)
+        resolved, report = merge_media_manifest_into_editorial(defaulted, media_manifest, media_source_policy="credit_only")
+        assert report["assembled"] == 1, report
+        query = f"{request['subject']} imagens oficiais"
+        assert resolved["items"][0]["post_validation_media_query"] == query
+        calls = []
+        uploads = []
+        upload = case.client.upload_media
+
+        def count_upload(*args, **kwargs):
+            result = upload(*args, **kwargs)
+            uploads.append(result["id"])
+            return result
+
+        def alternative(queries, *, limit, **_kwargs):
+            calls.append((queries, limit))
+            source.vision_unrelated = False
+            return [{"candidates": [asset(12), asset(13)], "completion_reason": "EXHAUSTED_VERIFIED"}]
+
+        source.vision_unrelated = True
+        monkeypatch.setattr(case.client, "upload_media", count_upload)
+        monkeypatch.setattr(search, "search_web_images_batch", alternative)
+        monkeypatch.setenv("HERMES_SESSION_ID", batch_id)
+        result = _apply_editorial_batch(case.client, config, case.root, resolved, dry_run=False, compact=False)["posts"][0]
+        assert result["status"] == "ready", result
+        assert calls == [([query], 2)] and len(set(uploads)) == 2
+        final = case.client.get_post(post_id)
+        assert final["status"] == "pending" and final["featured_media"] == cover_id
+        assert len(list(iter_content_images(final["content"]["raw"]))) == 2
+        meta = final["meta"]
+        assert manifest_matches(final, parse_manifest(meta["_hermes_ready_manifest"]),
+                                meta["_hermes_ready_hash"], policy_version=config.policy_version)
+        replay = _apply_editorial_batch(case.client, config, case.root, resolved, dry_run=False, compact=False)["posts"][0]
+        assert replay["status"] == "noop" and len(uploads) == 2 and len(calls) == 1
+        case.observations.append({"scenario": "v1_fresh_media_recovery", "post_id": post_id,
+                                  "ready_readback": True, "uploads": uploads, "replay": replay["status"]})

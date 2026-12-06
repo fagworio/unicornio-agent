@@ -386,8 +386,16 @@ def normalize_batch_editorial_copy(batch: dict[str, Any], root: Path) -> None:
             continue
         repaired = normalize_editorial_dashes(body, prose_only=True)
         if repaired != body:
-            editorial["cleaned_html"] = repaired
             item.setdefault("normalizations", []).append("editorial_dashes_normalized")
+        # Do not shift existing image positions or change the meaning of a
+        # fallback/source body. This projection runs before media planning.
+        if context.get("fresh_media_layout_source") is True and not re.search(r"<img\b", repaired, re.I):
+            cleaned = remove_empty_paragraphs(repaired)
+            if cleaned != repaired:
+                item.setdefault("normalizations", []).append("empty_paragraphs_removed")
+                repaired = cleaned
+        if repaired != body:
+            editorial["cleaned_html"] = repaired
 
 
 
@@ -1131,10 +1139,11 @@ def merge_media_manifest_into_editorial(
             editorial["media_plan"] = [*featured_rows, *inline]
             item["editorial"] = editorial
             search = media_row.get("search")
-            # Only the ordinary V1 retry with a known discovery history can
-            # spend the unused complementary query during apply.
+            # Fresh ordinary posts and verified retries may spend the unused
+            # complementary query; neither starts a new Vision budget.
             if (
-                retained and inline and subject and not featured_required
+                (retained or item.get("fresh_layout_source_signature"))
+                and inline and subject and not featured_required
                 and media_source_policy == "credit_only"
                 and isinstance(search, dict) and search.get("queries_attempted") == 1
                 and not search.get("recovery")
