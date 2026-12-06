@@ -2885,12 +2885,21 @@ def test_v1_fresh_media_recovers_after_visual_rejection(wordpress_e2e_case, monk
     from unicornio_editor import workflow
     from unicornio_editor.batch import normalize_batch_editorial_copy
     from unicornio_editor.manifest import manifest_matches, parse_manifest
-    from unicornio_editor.media import search
+    from unicornio_editor.media import downloader, search
     from unicornio_editor.media.relevance import iter_content_images
 
     case = wordpress_e2e_case
     post_id = case.post_id("v1_fresh_media_recovery")
     with ControlledSource() as source:
+        original_transport = downloader.urlopen_remote
+
+        def fixture_transport(request, *, mode, **kwargs):
+            url = request.full_url if hasattr(request, "full_url") else str(request)
+            if url.startswith((source.base_url + "/images/fresh-", case.url + "/wp-content/uploads/")):
+                mode = "off"  # only the disposable REST/media fixture
+            return original_transport(request, mode=mode, **kwargs)
+
+        monkeypatch.setattr(downloader, "urlopen_remote", fixture_transport)
         config = replace(
             _automatic_pipeline_config(case, source, post_id, media_source_policy="credit_only"),
             v1_original_cover_only=True,
