@@ -2385,6 +2385,10 @@ class WorkflowTests(unittest.TestCase):
             self.assertEqual(report["status"], "partial")
             self.assertEqual(report["partial"]["missing"], 2)
             self.assertFalse(report["wordpress_changed"])
+            self.assertEqual(report["effects"], {
+                "content_written": False, "meta_written": True, "media_uploaded": 0,
+                "ready_committed": False, "effects_unknown": False,
+            })
             self.assertEqual(len(client.updated), 1)
             state_meta = client.updated[0][1]["meta"]
             self.assertEqual(state_meta["_hermes_state"], "partial")

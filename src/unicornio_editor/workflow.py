@@ -2007,7 +2007,9 @@ def _apply_editorial_unlocked(
                     no_progress_attempts=no_progress,
                 )
                 return {
-                    "post_id": post_id, "wordpress_changed": True, "dry_run": False,
+                    # The legacy flag describes the visible editorial change.
+                    # Report operational metadata and uploads separately.
+                    "post_id": post_id, "wordpress_changed": False, "dry_run": False,
                     "effects": {"content_written": False, "meta_written": True,
                                 "media_uploaded": sum(row.get("uploaded") is True for row in media_results),
                                 "ready_committed": False, "effects_unknown": False},
