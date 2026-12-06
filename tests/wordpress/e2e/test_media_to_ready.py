@@ -2928,7 +2928,7 @@ def test_v1_fresh_media_recovers_after_visual_rejection(wordpress_e2e_case, monk
             "batch_id": batch_id, "results": [item],
         }, case.root)["posts"][0]
         assert request["needed"] == request["inline_deficit"] == 2
-        assert not request["featured_required"] and not request["existing_media_ids"]
+        assert not request["featured_required"] and not request.get("existing_media_ids")
         directory = case.root / "work" / "batches" / batch_id
         media_manifest = directory / "media.manifest.json"
         media_manifest.write_text(json.dumps({

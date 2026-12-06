@@ -1947,3 +1947,26 @@ class BatchContextTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_fresh_copy_cleanup_preserves_anchors_and_partial_binding(tmp_path):
+    from unicornio_editor.batch import batch_directory, normalize_batch_editorial_copy
+
+    batch_id = "fresh-copy"
+    directory = batch_directory(tmp_path, batch_id)
+    directory.mkdir(parents=True)
+    body = '<p>Texto</p><p>&nbsp;</p><p id="anchor"></p><pre><p></p></pre><p>Continuação</p>'
+    results = []
+    for post_id, overrides in [
+        (1, {}), (2, {"partial_resume": []}), (3, {"fresh_media_layout_source": False}),
+    ]:
+        (directory / f"post-{post_id}.json").write_text(json.dumps({
+            "post_id": post_id, "batch_id": batch_id, "fresh_media_layout_source": True, **overrides,
+        }))
+        results.append({"post_id": post_id, "status": "ok", "editorial": {
+            "site_relevance": {"decision": "process"}, "cleaned_html": body, "media_plan": [],
+        }})
+    normalize_batch_editorial_copy({"batch_id": batch_id, "results": results}, tmp_path)
+    assert results[0]["editorial"]["cleaned_html"] == body.replace("<p>&nbsp;</p>", "")
+    assert results[0]["normalizations"] == ["empty_paragraphs_removed"]
+    assert all(item["editorial"]["cleaned_html"] == body for item in results[1:])

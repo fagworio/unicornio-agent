@@ -1818,7 +1818,10 @@ def _apply_editorial_batch(
                         "result_status": result.get("status"),
                         "wordpress_changed": result.get("wordpress_changed"),
                         "effects": result.get("effects"),
-                        "effects_unknown": result.get("error_code") == "retained_media_upload_uncertain",
+                        "effects_unknown": (
+                            True if result.get("error_code") == "retained_media_upload_uncertain"
+                            else (result.get("effects") or {}).get("effects_unknown")
+                        ),
                         "duration_ms": round((time.monotonic() - attempt_started_at) * 1000),
                     })
                 if not result.get("dry_run") and result.get("status") == "ready":

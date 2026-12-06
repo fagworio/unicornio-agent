@@ -1157,6 +1157,8 @@ def merge_media_manifest_into_editorial(
                 recovery_query = f"{subject[:180]} imagens oficiais"
                 if recovery_query.casefold() != query.casefold():
                     item["post_validation_media_query"] = recovery_query
+                    if not retained:
+                        item["media_layout_source_signature"] = item["fresh_layout_source_signature"]
             if fallbacks:
                 item["media_fallback_candidates"] = fallbacks
                 report["fallback_candidates"] += len(fallbacks)
