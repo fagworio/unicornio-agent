@@ -2899,7 +2899,7 @@ def test_v1_fresh_media_recovers_after_visual_rejection(wordpress_e2e_case, monk
         cover = case.root / "fresh-original.webp"
         with Image.open(io.BytesIO(_artwork(19))) as image:
             image.resize((1280, 720)).save(cover, format="WEBP")
-        cover_id = case.client.upload_media(str(cover), filename=cover.name, title="Imported cover")["id"]
+        cover_id = case.client.upload_media(str(cover), filename=cover.name, title="Imported cover", alt_text="")["id"]
         case.client.update_post(post_id, {
             "title": editorial["seo"]["title"], "content": {"raw": editorial["cleaned_html"]},
             "featured_media": cover_id,
