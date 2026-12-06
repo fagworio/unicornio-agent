@@ -1255,6 +1255,35 @@ class BatchContextTests(unittest.TestCase):
             self.assertEqual(applied.call_args_list[1].args[3], 3)
             self.assertEqual(result["session"]["posts_touched"], [1, 3])
 
+    def test_interrupted_apply_keeps_own_unknown_receipt_and_sibling_returns(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            client = BatchClient({1: _post(1, "Primeira pauta"), 2: _post(2, "Segunda pauta")})
+            batch_id = "checkpoint"
+            batch = {"schema_version": 1, "batch_id": batch_id, "items": [
+                {"post_id": post_id, "editorial": {}} for post_id in (1, 2)
+            ]}
+
+            def apply_one(_client, _config, _root, post_id, _editorial, *, on_work_started, **_kwargs):
+                on_work_started()
+                if post_id == 1:
+                    raise TimeoutError("WordPress response lost")
+                return {"post_id": post_id, "status": "partial", "wordpress_changed": True,
+                        "effects": {"meta_written": True, "effects_unknown": False}}
+
+            config = Config("wordpress", "http://wp.test", "/wp-json/wp/v2", dry_run=False)
+            with mock.patch("unicornio_editor.cli.validate_editorial", return_value={}), mock.patch(
+                "unicornio_editor.cli.apply_editorial", side_effect=apply_one
+            ):
+                result = _apply_editorial_batch(client, config, root, batch, dry_run=False, compact=False)
+            files = root / "work" / "batches" / batch_id
+            first = json.loads(next(files.glob("apply-1-*.json")).read_text())
+            second = json.loads(next(files.glob("apply-2-*.json")).read_text())
+            assert first["status"] == "in_progress" and first["effects_unknown"] is True
+            assert result["posts"][0]["wordpress_changed"] is None
+            assert second["status"] == "returned" and second["effects"]["meta_written"] is True
+            assert result["posts"][1]["status"] == "partial"
+
     def test_apply_editorial_batch_isolates_results_per_post(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

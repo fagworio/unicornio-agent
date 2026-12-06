@@ -1497,7 +1497,7 @@ def _apply_editorial_batch(
                             work_started = False
 
                             def on_uncertain_work_started() -> None:
-                                nonlocal work_started, attempt_path
+                                nonlocal work_started
                                 retry_lock.assert_owned()
                                 committed, _ = session_budget.commit_touch(
                                     root, post_id, config, owner_id=owner_id
@@ -1766,7 +1766,7 @@ def _apply_editorial_batch(
             attempt_path = None
 
             def on_work_started() -> None:
-                nonlocal work_started
+                nonlocal work_started, attempt_path
                 if dry_run:
                     return
                 committed, _ = session_budget.commit_touch(
