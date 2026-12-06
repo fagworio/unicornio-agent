@@ -410,7 +410,7 @@ def load_config() -> Config:
         hermes_timeout=_float("HERMES_TIMEOUT", 90.0, 1.0, 600.0),
         max_posts_per_run=_int("EDITOR_MAX_POSTS_PER_RUN", 5, 1, 10),
         target_ready_per_run=_int("EDITOR_TARGET_READY_PER_RUN", 5, 1, 10),
-        max_posts_touched_per_run=_int("EDITOR_MAX_POSTS_TOUCHED_PER_RUN", 2, 0, 20),
+        max_posts_touched_per_run=_int("EDITOR_MAX_POSTS_TOUCHED_PER_RUN", Config.max_posts_touched_per_run, 0, 20),
         session_window_minutes=_int("EDITOR_SESSION_WINDOW_MINUTES", 90, 5, 1440),
         auto_score_margin=_int("EDITOR_AUTO_SCORE_MARGIN", 2, 0, 20),
         session_context_bytes_budget=_int(

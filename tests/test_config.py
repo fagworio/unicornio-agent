@@ -131,7 +131,7 @@ class ConfigTests(unittest.TestCase):
         # A meta de producao (READY) e o teto de posts TOCADOS sao coisas
         # diferentes: sem o segundo, a sessao tocava 8-15 posts perseguindo 5.
         self.assertEqual(config.target_ready_per_run, 5)
-        self.assertEqual(config.max_posts_touched_per_run, 2)
+        self.assertEqual(config.max_posts_touched_per_run, 5)
         # A janela PRECISA ser menor que o intervalo do cron (2h).
         self.assertEqual(config.session_window_minutes, 90)
         self.assertEqual(config.session_context_bytes_budget, 600_000)
