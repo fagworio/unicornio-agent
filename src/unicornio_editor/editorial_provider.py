@@ -9,12 +9,14 @@ an output envelope that ``apply-batch`` can consume.
 from __future__ import annotations
 
 import copy
+from datetime import datetime, timezone
 import hashlib
 import json
 import os
 import re
 import socket
 import tempfile
+import uuid
 from functools import wraps
 from pathlib import Path
 from typing import Any, Callable
@@ -66,6 +68,7 @@ class EditorialProviderError(RuntimeError):
         self.retry_after_seconds = retry_after_seconds
         self.retry_at = retry_at
         self.resume_batch_id = resume_batch_id
+        self.diagnostic: dict[str, Any] = {}
 
 
 _RELEVANCE_SCHEMA = {
@@ -1021,26 +1024,44 @@ def generate_editorial_batch(
                 retryable=True,
             ) from exc
 
-    normalized = _normalize_output(
-        _parse_json(_response_text(body)),
-        batch_id=batch_id,
-        post_ids={int(item["post_id"]) for item in posts},
-        min_confidence=min_confidence,
-        relevance_policies={
-            int(item["post_id"]): {
-                str(topic).strip().casefold()
-                for topic in ((item.get("relevance_policy") or {}).get("allowed_topics") or [])
-                if str(topic).strip()
-            }
-            for item in posts
-        },
-        localization_requirements={
-            int(item["post_id"]): bool((item.get("localization") or {}).get("required"))
-            for item in posts
-        },
-        source_facts={int(item["post_id"]): item for item in posts},
-        media_source_policy=media_source_policy,
-    )
+    try:
+        normalized = _normalize_output(
+            _parse_json(_response_text(body)),
+            batch_id=batch_id,
+            post_ids={int(item["post_id"]) for item in posts},
+            min_confidence=min_confidence,
+            relevance_policies={
+                int(item["post_id"]): {
+                    str(topic).strip().casefold()
+                    for topic in ((item.get("relevance_policy") or {}).get("allowed_topics") or [])
+                    if str(topic).strip()
+                }
+                for item in posts
+            },
+            localization_requirements={
+                int(item["post_id"]): bool((item.get("localization") or {}).get("required"))
+                for item in posts
+            },
+            source_facts={int(item["post_id"]): item for item in posts},
+            media_source_policy=media_source_policy,
+        )
+    except EditorialProviderError as exc:
+        # Keep an immutable, redacted attempt record. No malformed output may
+        # enter apply or replace any previously signed result.
+        attempt = uuid.uuid4().hex
+        ids = [int(post["post_id"]) for post in posts]
+        diagnostic = batch_directory(operation_root, batch_id) / f"editorial.failure-{attempt}.json"
+        _write_json(diagnostic, {
+            "batch_id": batch_id, "post_ids": ids, "source_input_sha256": input_sha256,
+            "attempt": attempt, "failure_class": exc.failure_class,
+            "provider": selected_provider, "at": datetime.now(timezone.utc).isoformat(),
+        })
+        exc.diagnostic = {
+            "failure_receipt": str(diagnostic), "failed_batch_id": batch_id,
+            "unprocessed_post_ids": ids,
+            "recovery": "prepare_singletons_once" if len(ids) > 1 and exc.retryable else "defer_post",
+        }
+        raise
     input_retry_modes = {
         int(item["post_id"]): str(item.get("retry_mode") or "").strip()
         for item in posts

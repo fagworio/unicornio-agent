@@ -1004,6 +1004,44 @@ class EditorialProviderTests(unittest.TestCase):
         self.assertTrue(backoff["active"])
         self.assertEqual(backoff["batch_id"], "editorial-test")
 
+    def test_malformed_envelope_is_audited_and_a_singleton_can_recover(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            with mock.patch(
+                "unicornio_editor.editorial_provider.hermes_command_available", return_value=True,
+            ), mock.patch(
+                "unicornio_editor.editorial_provider.call_hermes_oneshot",
+                side_effect=[
+                    ("not JSON, do not retain this response", {}),
+                    (json.dumps({
+                        "batch_id": "new-singleton",
+                        "results": [{"post_id": 2, "status": "needs_retry", "reason": "No source"}],
+                    }), {}),
+                ],
+            ) as provider:
+                with self.assertRaises(EditorialProviderError) as raised:
+                    self._run(root, provider="hermes")
+                diagnostic = raised.exception.diagnostic
+                self.assertEqual(diagnostic["recovery"], "prepare_singletons_once")
+                receipt = Path(diagnostic["failure_receipt"])
+                before = receipt.read_bytes()
+                self.assertNotIn(b"not JSON", before)
+                self.assertEqual(json.loads(before)["post_ids"], [1, 2])
+                self.assertEqual(json.loads(before)["failure_class"], "invalid_response")
+                self.assertFalse((receipt.parent / "editorial.output.json").exists())
+                source = root / "singleton.input.json"
+                source.write_text(json.dumps({
+                    "batch_id": "new-singleton",
+                    "posts": [{"post_id": 2, "cleaned_html": "<p>Texto</p>"}],
+                }))
+                result = generate_editorial_batch(
+                    source, api_key="", base_url=self.base, model="", root=root, provider="hermes",
+                )
+            self.assertEqual(result["count"], 1)
+            self.assertEqual(json.loads(Path(result["output"]).read_text())["results"][0]["post_id"], 2)
+            self.assertEqual(provider.call_count, 2)
+            self.assertEqual(receipt.read_bytes(), before)
+
     def test_invalid_http_response_body_is_classified(self):
         with tempfile.TemporaryDirectory() as directory:
             response = mock.MagicMock()

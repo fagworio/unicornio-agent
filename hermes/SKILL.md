@@ -283,6 +283,16 @@ Quando houver dois posts novos elegíveis, a antiga estratégia de microbatch er
    Todos os IDs devem ser únicos. Um artigo que não possa ser gerado deve sair
    como `status: needs_retry` com `reason`, sem invalidar o outro resultado. O
    código valida o envelope inteiro antes de aplicar o primeiro item.
+   Se a geração retornar `recovery=prepare_singletons_once`, o envelope inteiro
+   falhou: não execute mídia nem apply para aquele batch. Guarde o recibo de falha
+   e processe os demais cards. Somente com orçamento e sem cooldown global, reveja
+   a elegibilidade dos IDs indicados antes de preparar cada um individualmente
+   com `prepare-batch ID --root .` (batch novo), no máximo uma tentativa individual
+   por ID no ciclo. Se falhar de novo, registre e siga a fila. Nunca use essa
+   recuperação para timeout de apply, 429 ou falha global. Se apply não retornar,
+   trate os efeitos como desconhecidos até conciliar o snapshot, os recibos
+   `apply-<post_id>-<attempt>.json`, uploads, journal e GET autenticado.
+
 4. Aplique com:
 
    ```bash
