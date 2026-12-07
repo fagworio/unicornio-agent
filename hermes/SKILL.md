@@ -47,14 +47,15 @@ final e os fatos preparados, grava `media.input.json` e informa
 `media_input.status`. Se for `required`, execute o caminho retornado por
 `media_input.path`; no V1 padrão `needed` inclui somente imagens internas.
 A capa original do WordPress é preservada e só normalizada para WebP 1280×720.
-Na retomada V1 de artigo comum, um anexo já aprovado com a mesma URL direta da capa original não conta como imagem interna. Preserve o anexo e o journal; busque apenas a vaga que ficou faltando.
+Na retomada V1 de artigo comum, um anexo já aprovado com a mesma URL direta ou variante atestada da capa original não conta como imagem interna. Preserve o anexo e o journal; busque apenas a vaga que ficou faltando.
 
 Se a própria capa aparece em um bloco simples do corpo e a identidade do
 anexo foi confirmada, o gerador retira só essa cópia e recalcula o déficit
 antes de buscar imagens. Use a saída assinada do lote. Não mova a cópia para
 o fim, não altere a capa e não procure imagens extras quando o déficit for
 zero. Se o checklist ainda acusar `featured_inline_position`, registre a falha
-do post, mantenha as internas válidas e siga para os demais. O Vision verifica
+do post, mantenha as internas válidas e siga para os demais. Semelhança por
+pHash com a capa não prova cópia e não é um bloqueio no V1 padrão. O Vision verifica
 o assunto da imagem; não corrige posicionamento no HTML.
 Nunca busque ou envie candidata de capa; se ausente, o post requer capa manual. `media_input.blocked_posts` indica uma falha local de layout,
 como divergência na contagem de itens ou falta de alvos seguros. Os outros posts

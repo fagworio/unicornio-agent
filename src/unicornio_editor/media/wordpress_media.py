@@ -2,10 +2,29 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 import re
 import unicodedata
+
+def attachment_image_urls(attachment: Any, media_id: int) -> tuple[str, ...]:
+    """Exact original/rendition URLs attested by this WordPress attachment."""
+    if not isinstance(attachment, Mapping) or attachment.get("id") != media_id:
+        return ()
+    original = attachment.get("source_url")
+    if not isinstance(original, str) or not original.strip().startswith(("https://", "http://")):
+        return ()
+    details = attachment.get("media_details")
+    sizes = details.get("sizes") if isinstance(details, Mapping) else None
+    urls = [original]
+    if isinstance(sizes, Mapping):
+        urls.extend(row.get("source_url") for row in sizes.values() if isinstance(row, Mapping))
+    return tuple(dict.fromkeys(
+        url.strip() for url in urls
+        if isinstance(url, str) and url.strip().startswith(("https://", "http://"))
+    ))
+
 
 def friendly_media_filename(path: Path, candidate: dict[str, Any]) -> str:
     """Return a human-readable, stable WebP filename for a new attachment.

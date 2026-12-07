@@ -1116,7 +1116,13 @@ def _failed_items(checklist: dict | None) -> list[dict]:
     if not isinstance(checklist, dict):
         return []
     return [
-        {"name": item.get("name"), "detail": str(item.get("detail") or "")[:200]}
+        {
+            "name": item.get("name"),
+            "detail": str(item.get("detail") or "")[:200],
+            **({"identity_evidence": item["identity_evidence"][:12]}
+               if item.get("name") == "featured_inline_position"
+               and isinstance(item.get("identity_evidence"), list) else {}),
+        }
         for item in (checklist.get("items") or [])
         if item.get("status") in ("fail", "error") and item.get("name")
     ]

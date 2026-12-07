@@ -81,7 +81,7 @@ from .media.vision_policy import (
     trusted_featured_evidence,
     vision_cache_subject,
 )
-from .media.wordpress_media import upload_image
+from .media.wordpress_media import attachment_image_urls, upload_image
 from .observability import append_telemetry, build_processing_markers
 from .seo.rank_math import build_meta
 from .state import (
@@ -574,18 +574,15 @@ def _v1_bound_partial_rows(
     ]
 
 
-def _v1_original_cover_url(client: Any, featured_id: Any) -> str:
+def _v1_original_cover_urls(client: Any, featured_id: Any) -> tuple[str, ...]:
     if type(featured_id) is not int or featured_id <= 0:
-        return ""
+        return ()
     try:
         kwargs = {"timeout": 2.0} if isinstance(client, WordPressClient) else {}
         attachment = client.get_media(featured_id, **kwargs)
     except (WordPressError, OSError, TimeoutError):
-        return ""  # The existing final checklist still handles unverified identity.
-    if not isinstance(attachment, dict) or attachment.get("id") != featured_id:
-        return ""
-    url = attachment.get("source_url")
-    return url.strip() if isinstance(url, str) and url.startswith(("https://", "http://")) else ""
+        return ()  # The existing final checklist still handles unverified identity.
+    return attachment_image_urls(attachment, featured_id)
 
 
 def verified_v1_media_progress(
@@ -679,15 +676,15 @@ def verified_v1_media_progress(
                 "seo": draft.get("seo"),
             }
     # Runtime projection only. Never persist these as independent proof.
-    cover_url = ""
+    cover_urls: tuple[str, ...] = ()
     if (
         config.v1_original_cover_only and read_state(post).get("state") != STATE_PARTIAL
         and not saved.get("ready_staged")
         and any(not row.get("featured") and row.get("direct_image_url") for row in accepted)
     ):
-        cover_url = _v1_original_cover_url(client, post.get("featured_media"))
+        cover_urls = _v1_original_cover_urls(client, post.get("featured_media"))
     return {**saved, "rows": accepted, "protect_partial_inline": partial_inline, "resume_draft": resume_draft,
-            "original_cover_url": cover_url}
+            "original_cover_urls": cover_urls}
 
 
 def bind_v1_media_progress_editorial(
@@ -744,14 +741,14 @@ def place_v1_retained_media(
     section_rows: dict[str, list[dict[str, Any]]] = {}
     retained = []
     featured = None
-    cover_url = progress.get("original_cover_url") if not is_list and len(game_names) <= 1 else None
+    cover_urls = set(progress.get("original_cover_urls") or ()) if not is_list and len(game_names) <= 1 else set()
     for row in progress["rows"]:
         if row.get("featured"):
             featured = row
             continue
         # An already approved derivation of this original is still the cover,
         # not a new inline slot. Preserve the row and its attachment on disk.
-        if cover_url and cover_url in {row.get("direct_image_url"), row.get("media_url")}:
+        if cover_urls.intersection((row.get("direct_image_url"), row.get("media_url"))):
             continue
         if _canonical_image_url(row["media_url"]) in raw_urls:
             continue
@@ -831,6 +828,7 @@ class _V1MediaProgress:
         self.record.pop("protect_partial_inline", None)
         self.record.pop("resume_draft", None)
         self.record.pop("original_cover_url", None)
+        self.record.pop("original_cover_urls", None)
         self.record.pop("ready_manifest", None)
         self.record.pop("ready_staged", None)
         self.record["source_title"] = _post_title(post)
@@ -1908,6 +1906,10 @@ def _apply_editorial_unlocked(
                     partial_kind = "featured_vision"
                 elif featured_status != "valid":
                     partial_kind = "featured_missing"
+                elif technical_cover_only and any(
+                    row["name"] == "featured_inline_position" for row in failed_items
+                ):
+                    partial_kind = "featured_inline_repeat"
                 else:
                     partial_kind = "inline_missing"
                 baseline_inline_urls = _partial_relevant_urls(editorial["cleaned_html"], image_entities)

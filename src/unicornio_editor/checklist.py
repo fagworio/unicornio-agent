@@ -31,6 +31,7 @@ from .media.vision_gate import (
     verify_image_subject_decision,
     vision_config_ready,
 )
+from .media.wordpress_media import attachment_image_urls
 from .trailer import has_youtube_embed, trailer_search_evidence_matches_cache
 from .wordpress import WordPressClient
 
@@ -913,9 +914,11 @@ def run_pre_publish_checklist(
     # final editorial image. Compare canonical URLs first, then persisted V2
     # attachment identities when they are available.
     featured_url = ""
+    featured_attachment: Mapping[str, Any] = {}
     if featured_ok and client is not None:
         try:
-            featured_url = str((read_featured_attachment().get("source_url") or "")).strip()
+            featured_attachment = read_featured_attachment()
+            featured_url = str((featured_attachment.get("source_url") or "")).strip()
         except Exception:
             featured_url = ""
     if visual_identity_policy >= 4 and isinstance(media_context, Mapping):
@@ -985,27 +988,44 @@ def run_pre_publish_checklist(
             blocker="media_origin" if unverified_html_images else None,
             phase="media_validation" if unverified_html_images else None,
         )
+    # V1 technical mode keeps the original cover independent from subject
+    # Vision and does not infer cover identity from perceptual similarity.
+    # A WordPress size is an alias only when the same attachment lists it.
+    cover_repeat_proof: list[dict[str, Any]] = []
+    inline_url_key = str.strip if technical_cover_only else _canonical_image_url
     inline_ids_by_url: dict[str, int] = {}
     if isinstance(media_context, Mapping):
         inline_context = media_context.get("inline")
         if isinstance(inline_context, Mapping):
             for asset in inline_context.get("accepted") or []:
                 if isinstance(asset, Mapping) and asset.get("media_id") is not None:
-                    inline_ids_by_url[_canonical_image_url(str(asset.get("media_url") or ""))] = int(asset["media_id"])
-    repeated_featured_indexes = [
-        index for index, item in enumerate(content_images)
-        if (
-            featured_url and _canonical_image_url(str(item.get("src") or "")) == _canonical_image_url(featured_url)
-        ) or (
-            featured_ok
-            and inline_ids_by_url.get(_canonical_image_url(str(item.get("src") or ""))) == featured
-        )
-    ]
+                    inline_ids_by_url[inline_url_key(str(asset.get("media_url") or ""))] = int(asset["media_id"])
+    if technical_cover_only:
+        confirmed_cover_urls = set(attachment_image_urls(featured_attachment, featured)) if featured_ok else set()
+        for index, item in enumerate(content_images):
+            src = str(item.get("src") or "").strip()
+            proof = (
+                "same_attachment_id" if featured_ok and inline_ids_by_url.get(src) == featured else
+                "wordpress_attachment_url" if src in confirmed_cover_urls else None
+            )
+            if proof:
+                cover_repeat_proof.append({"image_index": index, "proof": proof})
+        repeated_featured_indexes = [row["image_index"] for row in cover_repeat_proof]
+    else:
+        repeated_featured_indexes = [
+            index for index, item in enumerate(content_images)
+            if (
+                featured_url and _canonical_image_url(str(item.get("src") or "")) == _canonical_image_url(featured_url)
+            ) or (
+                featured_ok
+                and inline_ids_by_url.get(_canonical_image_url(str(item.get("src") or ""))) == featured
+            )
+        ]
     # URL identity is not enough for re-compressed copies of the same key art.
     # The visual hash is deliberately fail-soft: an unavailable attachment is
     # not proof of equality, while a confirmed pair is never publishable as a
     # separate inline frame.
-    if featured_url and img_urls:
+    if not technical_cover_only and featured_url and img_urls:
         try:
             from .media.visual_hash import image_hashes, similar_image_pairs
 
@@ -1051,6 +1071,8 @@ def run_pre_publish_checklist(
             f"featured repetida no corpo nas posições {repeated_featured_indexes}"
         ),
     )
+    if cover_repeat_proof:
+        items[-1]["identity_evidence"] = cover_repeat_proof
 
     # 8. Every published image must be WebP.
     image_urls = list(inline_images)
@@ -1638,6 +1660,7 @@ def run_pre_publish_checklist(
         **({"confirmed_v1_featured": confirmed_v1_featured} if confirmed_v1_featured else {}),
         "language": language_report,
         "media_decision": {
+            **({"editorial_words": words} if v1_media_quota else {}),
             "required": required,
             "accepted": image_count,
             "missing": max(0, required - image_count),

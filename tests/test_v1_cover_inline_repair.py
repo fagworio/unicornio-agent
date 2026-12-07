@@ -110,3 +110,63 @@ def test_cover_repair_leaves_a_verified_resume_unchanged(tmp_path):
     normalize_batch_featured_repeat({"batch_id": "retained", "results": [row]}, tmp_path)
     assert row["editorial"]["cleaned_html"] == body
     assert "cover_repair_source_signature" not in row
+
+def test_v1_technical_cover_match_requires_attachment_evidence():
+    from unittest.mock import patch
+    from test_checklist import FakeClient, editorial_payload, make_post
+    from unicornio_editor.checklist import run_pre_publish_checklist
+    from unicornio_editor.config import Config
+
+    size = "https://site.example/media/capa-240x180.webp"
+    guessed_variant = "https://site.example/media/capa-800x450.webp"
+    query_variant = COVER + "?frame=2"
+    retained = "https://site.example/media/reused-cover.webp"
+    other = "https://site.example/media/other.webp"
+    calls = []
+
+    class Client(FakeClient):
+        def get_media(self, media_id):
+            return {
+                **super().get_media(media_id), "source_url": COVER, "mime_type": "image/webp",
+                "media_details": {
+                    "width": 1280, "height": 720,
+                    "sizes": {"thumbnail": {"source_url": size}},
+                },
+            }
+
+    def pairs(urls, **_kwargs):
+        calls.append(urls)
+        return [(COVER, guessed_variant, 4)] if COVER in urls else []
+
+    def checks(url, rows=()):
+        html = "<p>Redfall é um jogo de aventura.</p>" + "".join(
+            f'<figure><img src="{item}" alt="Redfall" width="800" height="450"></figure>'
+            for item in (url, other)
+        )
+        with patch("unicornio_editor.media.visual_hash.image_hashes", return_value={}):
+            with patch("unicornio_editor.media.visual_hash.similar_image_pairs", side_effect=pairs):
+                result = run_pre_publish_checklist(
+                    post=make_post(), editorial=editorial_payload(game_name="Redfall", cleaned_html=html),
+                    content=html, backup_path=None,
+                    config=Config("wordpress", "http://wp.test", "/wp-json/wp/v2", dry_run=True),
+                    client=Client(), technical_cover_only=True, v1_media_quota=True,
+                    media_context={"inline": {"accepted": rows}},
+                )
+        return {row["name"]: row for row in result["items"]}
+
+    for unfounded in (guessed_variant, query_variant):
+        result = checks(unfounded)
+        assert result["featured_inline_position"]["status"] == "pass"
+        assert result["imagens_no_corpo"]["status"] == "pass"
+        assert result["destaque_1280x720"]["status"] == result["destaque_formato"]["status"] == "pass"
+        assert result["imagens_visao"]["status"] == "skip"
+    assert calls and all(COVER not in call for call in calls)
+
+    for exact in (COVER, size):
+        result = checks(exact)["featured_inline_position"]
+        assert result["status"] == "fail"
+        assert result["identity_evidence"] == [{"image_index": 0, "proof": "wordpress_attachment_url"}]
+
+    row = checks(retained, [{"media_url": retained, "media_id": 7}])["featured_inline_position"]
+    assert row["status"] == "fail"
+    assert row["identity_evidence"] == [{"image_index": 0, "proof": "same_attachment_id"}]

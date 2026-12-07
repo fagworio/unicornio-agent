@@ -40,7 +40,7 @@ Os testes usam WordPressClient e WordPressWriterV2 reais sobre REST autenticada.
     simula um identificador diferente; a janela seguinte confirma a identidade
     original, preserva o manifesto e reconcilia sem outro POST de publicação.
 
-24. Capa JPEG original e genérica no V1: conversão para WebP 1280×720 sem Vision da capa, duas imagens internas mantidas, manifesto e READY confirmados por REST e reaplicar sem outro upload.
+24. Capa JPEG original e genérica no V1: conversão para WebP 1280×720 sem Vision da capa nem comparação perceptual capa/corpo, duas imagens internas mantidas, manifesto e READY confirmados por REST e reaplicar sem outro upload. O cenário de reparo de capa repetida usa uma variante de tamanho atestada pelo WordPress, preserva o anexo e busca apenas a vaga faltante.
 25. PARTIAL V1 com três imagens internas vinculadas no manifesto e um registro independente apenas para a capa original normalizada: mantém os três IDs no novo layout, busca apenas a quarta imagem, confirma READY por REST e reaplica sem novo upload ou Vision das imagens retidas.
 
 26. Checkpoint PARTIAL que registrava 2/2: recalcula o requisito editorial de

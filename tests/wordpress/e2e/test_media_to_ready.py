@@ -2653,7 +2653,7 @@ def test_v1_normalizes_only_original_cover_and_reaches_ready(wordpress_e2e_case,
 
     from unicornio_editor import workflow
     from unicornio_editor.manifest import manifest_matches, parse_manifest
-    from unicornio_editor.media import downloader
+    from unicornio_editor.media import downloader, visual_hash
 
     case = wordpress_e2e_case
     post_id = case.post_id("v1_original_cover_ready")
@@ -2707,6 +2707,17 @@ def test_v1_normalizes_only_original_cover_and_reaches_ready(wordpress_e2e_case,
             f'<figure><img src="{url}" width="800" height="450" alt="Hollow Knight Silksong" />'
             '<figcaption>Crédito: Imagem ilustrativa.</figcaption></figure>' for url in inline
         )
+        comparisons = []
+        real_pairs = visual_hash.similar_image_pairs
+
+        def compare(urls, **kwargs):
+            comparisons.append(tuple(urls))
+            cover_urls = [url for url in urls if url not in inline]
+            if cover_urls and inline[0] in urls:
+                return [(cover_urls[0], inline[0], 4)]
+            return real_pairs(urls, **kwargs)
+
+        monkeypatch.setattr(visual_hash, "similar_image_pairs", compare)
         observed = []
         allowed = {cover["source_url"]}
         original_transport = downloader.urlopen_remote
@@ -2792,13 +2803,15 @@ def test_v1_normalizes_only_original_cover_and_reaches_ready(wordpress_e2e_case,
         assert manifest_matches(after, parse_manifest(after["meta"]["_hermes_ready_manifest"]),
                                 after["meta"]["_hermes_ready_hash"], policy_version=config.policy_version)
         assert all(url in after["content"]["raw"] for url in inline)
+        assert comparisons and all(set(group) <= set(inline) for group in comparisons)
         assert source.vision_pixel_hashes == []
         assert workflow.apply_editorial(case.client, config, case.root, post_id, editorial)["status"] == "noop"
         assert observed == [normalized["id"]]
         case.observations.append({
             "operation": "v1_original_cover_ready", "source_cover_id": cover["id"],
             "normalized_cover_id": normalized["id"], "inline_count": len(inline),
-            "semantic_vision_calls": len(source.vision_pixel_hashes), "after": _snapshot(after),
+            "semantic_vision_calls": len(source.vision_pixel_hashes),
+            "cover_excluded_from_perceptual_gate": True, "after": _snapshot(after),
         })
 
 def test_v1_cover_duplicate_repair_fills_one_slot_and_preserves_sibling(wordpress_e2e_case, monkeypatch):
@@ -2846,8 +2859,10 @@ def test_v1_cover_duplicate_repair_fills_one_slot_and_preserves_sibling(wordpres
         _, cover = image_asset("Hollow-Knight-Silksong-cover-repeat", 1, (1280, 720))
         inline_path, inline = image_asset("Hollow-Knight-Silksong-retained", 2, (800, 450))
         repeat_path, repeat = image_asset("Hollow-Knight-Silksong-derived-cover", 1, (800, 450))
+        variant = cover["media_details"]["sizes"]["medium"]["source_url"]
+        assert variant != cover["source_url"]
         duplicate_html = (
-            f'<figure><img src="{cover["source_url"]}" alt="Hollow Knight Silksong" />'
+            f'<figure><img src="{variant}" alt="Hollow Knight Silksong" />'
             '<figcaption>Crédito: Team Cherry.</figcaption></figure>'
         )
         inline_html = (
@@ -2903,9 +2918,9 @@ def test_v1_cover_duplicate_repair_fills_one_slot_and_preserves_sibling(wordpres
         requests = {row["post_id"]: row for row in requested["posts"]}
         assert set(requests) == {stale_id, post_id}
         assert all(row["needed"] == 1 and not row["featured_required"] for row in requests.values()), requests
-        assert requests[stale_id]["excluded_direct_image_urls"] == [cover["source_url"]]
+        assert {cover["source_url"], variant} <= set(requests[stale_id]["excluded_direct_image_urls"])
         assert requests[post_id]["existing_media_ids"] == [inline["id"]]
-        assert set(requests[post_id]["excluded_direct_image_urls"]) == {distinct_url, cover["source_url"]}
+        assert {distinct_url, cover["source_url"], variant} <= set(requests[post_id]["excluded_direct_image_urls"])
         assert journal.read_bytes() == checkpoint_before
         directory = case.root / "work" / "batches" / batch_id
         manifest_path = directory / "media.manifest.json"
@@ -2951,7 +2966,8 @@ def test_v1_cover_duplicate_repair_fills_one_slot_and_preserves_sibling(wordpres
             "operation": "v1_cover_repeat_repair", "before_inline_deficit": 0,
             "verified_inline_deficit": 1, "retained_inline_id": inline["id"],
             "cover_id": cover["id"], "vision_calls": len(source.vision_pixel_hashes),
-            "stale_sibling_unchanged": True, "replay": "noop", "after": _snapshot(after),
+            "stale_sibling_unchanged": True, "confirmed_wordpress_size_variant": True,
+            "replay": "noop", "after": _snapshot(after),
         })
 
 

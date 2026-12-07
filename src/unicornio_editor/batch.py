@@ -64,7 +64,7 @@ from .workflow import (
     place_v1_retained_media,
     bind_v1_media_progress_editorial,
     guard_v1_partial_subject,
-    _v1_original_cover_url,
+    _v1_original_cover_urls,
     verified_v1_media_progress,
     verified_v1_partial_resume,
 )
@@ -446,9 +446,9 @@ def normalize_batch_featured_repeat(batch: dict[str, Any], root: Path) -> None:
                    for t in (title, editorial.get("title") or title, seo_title or title))
         ):
             continue
-        # Similar filenames or different query strings can represent different
-        # assets. Remove only the URL WordPress gave us for this attachment.
-        repaired, removed = remove_confirmed_cover_blocks(body, lambda url: url == cover["source_url"])
+        # Exact URLs only, including renditions attested by this attachment.
+        confirmed_urls = {cover["source_url"], *(cover.get("variant_urls") or ())}
+        repaired, removed = remove_confirmed_cover_blocks(body, confirmed_urls.__contains__)
         if removed:
             editorial["cleaned_html"] = repaired
             item["cover_repair_source_signature"] = signature
@@ -649,18 +649,18 @@ def build_media_resolve_batch_input(
             raise BatchError(f"subject vazio ao montar mídia para post {post_id}")
         retained_assets = retained + ([retained_cover] if retained_cover else [])
         repair_signature = result.get("cover_repair_source_signature")
-        repaired_cover_url = (
-            featured.get("source_url")
+        repaired_cover_urls = (
+            [featured.get("source_url"), *(featured.get("variant_urls") or ())]
             if repair_signature and repair_signature == context.get("queue_source_signature")
-            and isinstance(featured, dict) else None
+            and isinstance(featured, dict) else []
         )
-        resumed_cover_url = (
-            progress.get("original_cover_url")
-            if isinstance(progress, dict) and promised_items is None and len(game_names) <= 1 else None
+        resumed_cover_urls = (
+            progress.get("original_cover_urls") or ()
+            if isinstance(progress, dict) and promised_items is None and len(game_names) <= 1 else ()
         )
         excluded_urls = list(dict.fromkeys(
             [row["direct_image_url"] for row in retained_assets if row.get("direct_image_url")]
-            + [url for url in (repaired_cover_url, resumed_cover_url) if isinstance(url, str) and url]
+            + [url for url in (*repaired_cover_urls, *resumed_cover_urls) if isinstance(url, str) and url]
         ))
         requests.append({
             "post_id": post_id,
@@ -1594,9 +1594,11 @@ def _context_for_post(
             exists and "<img" in cleaned_html.casefold() and progress is None and resume is None
             and state.get("state") != STATE_PARTIAL and not _load_partial_manifest(root, post["id"])
         ):
-            source_url = _v1_original_cover_url(client, original_id)
-            if source_url:
-                featured["source_url"] = source_url
+            cover_urls = _v1_original_cover_urls(client, original_id)
+            if cover_urls:
+                featured["source_url"] = cover_urls[0]
+                if cover_urls[1:]:
+                    featured["variant_urls"] = list(cover_urls[1:])
     elif (
         isinstance(retained_featured, dict) and retained_featured.get("status") in {"valid", "verification_pending"}
         and type(retained_featured.get("media_id")) is int and retained_featured["media_id"] > 0
