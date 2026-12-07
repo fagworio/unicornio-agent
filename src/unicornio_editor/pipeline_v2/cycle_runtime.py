@@ -788,10 +788,18 @@ def _reconciled_detail(
     html_readback_status = str(journal.get("html_readback_status") or "")
     if not html_readback_status:
         html_readback_status = "confirmed_legacy" if media_readback else "not_recorded"
+    diagnostic = journal.get("failure_diagnostic")
+    same_attempt = (
+        isinstance(diagnostic, dict)
+        and diagnostic.get("post_id") == int(post_id)
+        and bool(journal.get("run_id"))
+        and diagnostic.get("run_id") == journal.get("run_id")
+    )
     return {
         "post_id": int(post_id),
         "initial_state": "pending",
         "outcome": outcome,
+        **({"failure_diagnostic": diagnostic} if same_attempt else {}),
         "ready_verified": state.state is LifecycleState.READY,
         "journal_status": str(journal.get("status") or "unknown"),
         "journal_transaction_readback": journal.get("readback") is True,

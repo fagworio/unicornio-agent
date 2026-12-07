@@ -1243,6 +1243,46 @@ def _write_v2_journal_payload(
     temporary.replace(target)
 
 
+def _v2_failure_diagnostic(
+    context: Mapping[str, Any],
+    post_id: int,
+    run_id: str,
+    blocker: str | None,
+    *,
+    journal: Mapping[str, Any] | None = None,
+    error: Exception | None = None,
+) -> dict[str, Any]:
+    cause = context.get("_v2_failure")
+    if error is None and not cause and blocker != "internal_error":
+        return {}
+    operation = str(context.get("_v2_operation") or "runtime")
+    if error is not None:
+        prior_cause = cause
+        cause = {
+            "failure_stage": operation,
+            "failure_code": "writer_exception" if operation == "writer" else "stage_exception",
+            "exception_type": type(error).__name__,
+            **({"prior_stage_failure": prior_cause} if prior_cause else {}),
+        }
+    journal = journal or {}
+    # These are observations, not permission to continue/replay. In
+    # particular, an opened upload without response proves no safe rollback.
+    upload_started = context.get("_v2_media_upload_started") is True
+    upload_confirmed = context.get("_v2_media_upload_confirmed") is True
+    return {
+        "post_id": int(post_id), "run_id": run_id, "pipeline": "v2",
+        "blocker": blocker,
+        "failure_stage": operation, "failure_code": "cause_unknown",
+        **(cause or {}),
+        "writer_started": journal.get("writer_started"),
+        "media_upload_started": True if upload_started else None,
+        "media_upload_confirmed": True if upload_confirmed else None,
+        "media_effects": "confirmed" if upload_confirmed else "unknown",
+        "readback_confirmed": journal.get("readback") is True,
+        "media_readback_confirmed": journal.get("media_readback_status") == "confirmed",
+    }
+
+
 def _write_v2_journal_checkpoint(
     root: Path,
     post_id: int,
@@ -1253,6 +1293,7 @@ def _write_v2_journal_checkpoint(
     cycle_id: str | None = None,
     cycle_round: int | None = None,
     authorization_id: str | None = None,
+    failure_diagnostic: Mapping[str, Any] | None = None,
 ) -> None:
     target = Path(root) / "work" / "v2-journal" / f"{post_id}.json"
     payload = {
@@ -1268,6 +1309,7 @@ def _write_v2_journal_checkpoint(
         **({"cycle_id": cycle_id} if cycle_id else {}),
         **({"cycle_round": cycle_round} if cycle_round is not None else {}),
         **({"authorization_id": authorization_id} if authorization_id else {}),
+        **({"failure_diagnostic": dict(failure_diagnostic)} if failure_diagnostic else {}),
     }
     _write_v2_journal_payload(target, payload)
 
@@ -1282,6 +1324,7 @@ def _record_v2_writer_exception(
     cycle_round: int | None = None,
     authorization_id: str | None = None,
     error: Exception,
+    context: Mapping[str, Any] | None = None,
 ) -> None:
     """Record an outer writer error without erasing a more precise journal.
 
@@ -1317,6 +1360,10 @@ def _record_v2_writer_exception(
             "error_class": type(error).__name__,
             "detail": str(error)[:400],
         }
+        if context is not None:
+            existing["failure_diagnostic"] = _v2_failure_diagnostic(
+                context, post_id, run_id, "internal_error", journal=existing, error=error,
+            )
         _write_v2_journal_payload(target, existing, protect_incomplete=False)
         return
     _write_v2_journal_checkpoint(
@@ -2720,6 +2767,8 @@ class ProductionMediaResolver:
 
         def accept_result(result: dict[str, Any], plan_item: dict[str, Any]) -> None:
             nonlocal current_featured, current_inline
+            if result.get("uploaded") is True:
+                context["_v2_media_upload_confirmed"] = True
             if result.get("status") not in {None, "accepted", "ok"}:
                 return
             if not result.get("media_id") or not result.get("media_url"):
@@ -2790,6 +2839,7 @@ class ProductionMediaResolver:
                 previous_inline_visual_assets=baseline_inline_assets,
                 featured_visual_asset=baseline_featured_asset,
                 visual_comparison_budget=visual_comparison_budget,
+                before_upload=lambda _asset: context.update(_v2_media_upload_started=True),
                 on_accepted=lambda result: accept_result(result, plan[0]),
             )
             visual_identity_pending = visual_identity_pending or any(
@@ -4026,6 +4076,12 @@ class WordPressWriterV2:
             "writer_status": "not_started",
             "writer_outcome": "pending",
         }
+        failure = _v2_failure_diagnostic(
+            context, post_id, expected_run_id, outcome.blocker.value if outcome.blocker else None,
+            journal=intent,
+        )
+        if failure:
+            intent["failure_diagnostic"] = failure
         if not candidate_fresh and outcome.type.value == "ready":
             raise RuntimeError("stale editorial candidate cannot produce READY")
         _write_v2_journal_payload(journal, intent)
@@ -4369,6 +4425,11 @@ class WordPressWriterV2:
         if media_readback:
             media_state = "applied_readback_confirmed"
             media_readback_status = "confirmed"
+        if failure:
+            failure.update(
+                writer_started=intent["writer_started"], readback_confirmed=True,
+                media_readback_confirmed=media_readback,
+            )
         intent["writer_outcome"] = "changed" if changed else "no_change"
         _write_v2_journal_payload(
             journal,
@@ -4383,6 +4444,7 @@ class WordPressWriterV2:
         )
         return {
             "wordpress_changed": changed,
+            **({"failure_diagnostic": failure} if failure else {}),
             "readback": True,
             "state_readback": True,
             "media_readback": media_readback,
@@ -4879,6 +4941,7 @@ def run_v2(
             context["candidate_must_be_fresh"] = initial.phase is not Phase.VALIDATE
             post_started_at = monotonic()
             buffered = BufferedStateStore(initial)
+            context["_v2_operation"] = "journal_start"
             try:
                 from ..observability import append_telemetry
 
@@ -4928,6 +4991,11 @@ def run_v2(
                     except Exception:
                         pass
                 outcome = PipelineRunner(buffered, stages, config=config).run_one(post_id, context)
+                context["_v2_operation"] = "checkpoint"
+                failure = _v2_failure_diagnostic(
+                    context, post_id, run_id, outcome.blocker.value if outcome.blocker else None,
+                    journal={"writer_started": False},
+                )
                 _write_v2_media_checkpoint(
                     root,
                     post_id,
@@ -4946,6 +5014,7 @@ def run_v2(
                     cycle_id=str(cycle_id or ""),
                     cycle_round=cycle_round,
                     authorization_id=authorization_id,
+                    failure_diagnostic=failure,
                 )
                 error_path = root / "backups" / str(post_id) / "editorial.error.json"
                 if (
@@ -4984,6 +5053,7 @@ def run_v2(
                         )
                     except (OSError, ValueError):
                         context["provider_reason"] = "provider_error"
+                context["_v2_operation"] = "writer"
                 try:
                     write = WordPressWriterV2(
                         post_client, root, policy_version=config.policy_version
@@ -4999,6 +5069,7 @@ def run_v2(
                             cycle_round=cycle_round,
                             authorization_id=authorization_id,
                             error=exc,
+                            context=context,
                         )
                     except Exception as journal_exc:  # noqa: BLE001 - preserve original failure
                         try:
@@ -5022,6 +5093,7 @@ def run_v2(
                     except Exception:  # noqa: BLE001 - telemetry cannot mask failure
                         pass
                     raise
+                context["_v2_operation"] = "checkpoint_after_writer"
                 canonical_state = write.get("state")
                 if isinstance(canonical_state, dict):
                     buffered.state = WorkState.from_dict(canonical_state)
@@ -5114,6 +5186,9 @@ def run_v2(
                         "provider_retryable": context.get("provider_retryable"),
                         "provider_http_status": context.get("provider_http_status"),
                     }
+                    failure = write.get("failure_diagnostic")
+                    if failure:
+                        funnel_fields["failure_diagnostic"] = failure
                     append_telemetry(root, "v2_funnel", stage="processed", **funnel_fields)
                     written_state = write.get("state")
                     if (
@@ -5127,10 +5202,15 @@ def run_v2(
             except Exception as exc:  # noqa: BLE001 - isolate one post
                 failed += 1
                 journal_status = None
+                failure = _v2_failure_diagnostic(context, post_id, run_id, "internal_error", error=exc)
                 try:
                     journal_path = root / "work" / "v2-journal" / f"{int(post_id)}.json"
                     current_journal = json.loads(journal_path.read_text(encoding="utf-8"))
-                    journal_status = str(current_journal.get("status") or "")
+                    if str(current_journal.get("run_id") or "") == run_id:
+                        journal_status = str(current_journal.get("status") or "")
+                        failure = _v2_failure_diagnostic(
+                            context, post_id, run_id, "internal_error", journal=current_journal, error=exc,
+                        )
                     if (
                         str(current_journal.get("run_id") or "") == run_id
                         and journal_status in {"running", "validated"}
@@ -5140,6 +5220,7 @@ def run_v2(
                             **current_journal,
                             "status": "failed_pre_writer",
                             "failure_class": "recoverable_pre_writer",
+                            "failure_diagnostic": failure,
                             "resumable": True,
                             "writer_started": False,
                             "readback": False,
@@ -5162,6 +5243,7 @@ def run_v2(
                     "blocker": "internal_error",
                     "detail": str(exc)[:400],
                     "journal_status": journal_status,
+                    "failure_diagnostic": failure,
                     "run_id": run_id,
                     "cycle_id": str(cycle_id or ""),
                     "cycle_round": cycle_round,
@@ -5180,6 +5262,7 @@ def run_v2(
                         cycle_id=str(cycle_id or ""),
                         cycle_round=cycle_round,
                         blocker="internal_error",
+                        failure_diagnostic=failure,
                     )
                 except Exception:
                     pass

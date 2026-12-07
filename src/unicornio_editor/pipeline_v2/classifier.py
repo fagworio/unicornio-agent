@@ -1,6 +1,7 @@
 """Pure V2 outcome classifier; the only module allowed to choose an outcome."""
 
 from datetime import datetime, timedelta, timezone
+import re
 from typing import Any
 
 from .model import (
@@ -121,6 +122,38 @@ def _failures(validation: dict[str, Any]) -> list[tuple[BlockerCode, str, Phase 
         else:
             result.append((BlockerCode.INTERNAL_ERROR, str(failure.get("gate", "")), phase_value, detail))
     return result
+
+
+def internal_result_diagnostic(
+    editorial: dict[str, Any], validation: dict[str, Any], outcome: Outcome,
+) -> dict[str, Any]:
+    """Explain the existing decision; never select or override an outcome."""
+    if outcome.blocker is not BlockerCode.INTERNAL_ERROR:
+        return {}
+    failures = _failures(validation)
+    if not failures:
+        if editorial_decision(editorial) != "process":
+            return {"failure_stage": Phase.RELEVANCE.value, "failure_code": "editorial_decision_invalid"}
+        return {"failure_stage": Phase.VALIDATE.value, "failure_code": "validation_result_incomplete"}
+
+    for raw in validation.get("failures") or []:
+        if not isinstance(raw, dict):
+            continue
+        blocker, gate, _, _ = _failures({"failures": [raw]})[0]
+        if blocker not in OPERATIONAL_BLOCKERS:
+            continue
+        if blocker is not BlockerCode.INTERNAL_ERROR:
+            break
+        result: dict[str, Any] = {"failure_stage": Phase.VALIDATE.value, "failure_code": "cause_unknown"}
+        explicit = raw.get("blocker")
+        if explicit and explicit != BlockerCode.INTERNAL_ERROR.value:
+            result["failure_code"] = "unknown_validation_blocker"
+        elif not explicit and blocker_for_gate(gate) is None:
+            result["failure_code"] = "unknown_validation_gate" if raw.get("gate") else "validation_result_incomplete"
+        if isinstance(raw.get("gate"), str) and re.fullmatch(r"[a-z][a-z0-9_]{0,63}", gate):
+            result["gate"] = gate
+        return result
+    return {"failure_stage": Phase.VALIDATE.value, "failure_code": "cause_unknown"}
 
 
 def _retry(

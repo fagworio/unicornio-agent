@@ -47,6 +47,7 @@ from ..media.inserter import (
 from ..media.vision_gate import VisionGateError
 from ..wordpress import WordPressError
 from ..workflow import (
+    MediaFunnelInvariantError,
     _execute_media_plan,
     _seo_keyword_candidates,
     compose_final_content,
@@ -951,6 +952,10 @@ class ProductionMediaStage:
                     self.root,
                     preflight=checked,
                     post_id=int(context["post_id"]),
+                    before_upload=lambda _asset: context.update(_v2_media_upload_started=True),
+                    on_accepted=lambda asset: (
+                        context.update(_v2_media_upload_confirmed=True) if asset.get("uploaded") is True else None
+                    ),
                     previous_inline_phashes=tuple(item.phash for item in previous.inline if item.phash),
                     previous_inline_visual_assets=[item.to_dict() for item in previous.inline],
                     featured_visual_asset=(
@@ -1047,6 +1052,12 @@ class ProductionMediaStage:
             raise StageError(
                 blocker, Phase.MEDIA, _redact_text(f"{type(exc).__name__}: {exc}"),
                 media_progress=progress,
+                failure_code=(
+                    "media_invariant" if isinstance(exc, MediaFunnelInvariantError) else
+                    "provider_failure" if blocker is BlockerCode.PROVIDER_ERROR else
+                    "wordpress_failure" if blocker is BlockerCode.WORDPRESS_ERROR else
+                    "stage_exception"
+                ),
             ) from exc
 
     @staticmethod

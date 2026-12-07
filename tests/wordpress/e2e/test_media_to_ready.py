@@ -380,6 +380,81 @@ def test_automatic_media_pipeline_reaches_ready(wordpress_e2e_case, monkeypatch)
         assert "wp-content/uploads" in raw and "<iframe" not in raw
 
 
+def test_v2_media_invariant_keeps_attachment_and_healthy_post_reaches_ready(wordpress_e2e_case, monkeypatch):
+    from dataclasses import replace
+
+    from unicornio_editor.manifest import manifest_matches, parse_manifest
+    from unicornio_editor.pipeline_v2 import runtime
+    from unicornio_editor.workflow import MediaFunnelInvariantError
+
+    monkeypatch.setattr(
+        "unicornio_editor.workflow.find_game_trailer_with_status",
+        lambda *a, **k: (None, "search_failed"),
+    )
+    case = wordpress_e2e_case
+    with ControlledSource() as source:
+        source_url = f"{source.base_url}/article"
+        failed_id = _prepare_automatic_pipeline_case(
+            case, "v2_diagnostic_failed", source_url, _automatic_pipeline_editorial(),
+        )
+        healthy_id = _prepare_automatic_pipeline_case(
+            case, "v2_diagnostic_healthy", source_url, _automatic_pipeline_editorial(),
+        )
+        before = _snapshot(case.client.get_post(failed_id))
+        confirmed_ids = set()
+        original = runtime._execute_media_plan
+
+        def interrupt_after_checkpoint(*args, **kwargs):
+            if kwargs.get("post_id") != failed_id:
+                return original(*args, **kwargs)
+            accepted = kwargs["on_accepted"]
+
+            def interrupt(asset):
+                accepted(asset)
+                if asset.get("uploaded") is True:
+                    confirmed_ids.add(int(asset["media_id"]))
+                    raise MediaFunnelInvariantError("fixture invariant after confirmed upload")
+
+            return original(*args, **{**kwargs, "on_accepted": interrupt})
+
+        monkeypatch.setattr(runtime, "_execute_media_plan", interrupt_after_checkpoint)
+        config = replace(_automatic_pipeline_config(case, source, failed_id), v2_admission_allowlist=(failed_id, healthy_id))
+        result = run_v2(
+            case.client, config, case.root, limit=2, retry_post_ids=(failed_id,), max_new_posts=1,
+        )
+        assert [row["post_id"] for row in result["details"]] == [failed_id, healthy_id], result
+        blocked, healthy = result["details"]
+        assert blocked["outcome"] == "retry" and blocked["blocker"] == "internal_error"
+        diagnostic = blocked["failure_diagnostic"]
+        assert diagnostic["failure_code"] == "media_invariant"
+        assert diagnostic["exception_type"] == "MediaFunnelInvariantError"
+        assert diagnostic["media_upload_started"] is True and diagnostic["media_upload_confirmed"] is True
+        assert diagnostic["media_readback_confirmed"] is False
+        journal = json.loads((case.root / "work/v2-journal" / f"{failed_id}.json").read_text())
+        assert journal["failure_diagnostic"] == diagnostic and journal["status"] == "committed"
+        assert diagnostic["run_id"] == journal["run_id"] == blocked["run_id"]
+        assert confirmed_ids and confirmed_ids.issubset(blocked["media_ids"])
+        failed_after = _snapshot(case.client.get_post(failed_id))
+        assert failed_after["status"] == "pending" and failed_after["ready_state"] != "ready"
+        assert failed_after["content_sha256"] == before["content_sha256"]
+        cooldown = run_v2(case.client, config, case.root, post_id=failed_id)
+        assert cooldown["selected"] == 0 and len(confirmed_ids) == 1
+
+        assert healthy["outcome"] == "ready" and healthy["readback"] is True
+        post = case.client.get_post(healthy_id)
+        meta = post["meta"]
+        assert post["status"] == "pending"
+        assert manifest_matches(
+            post, parse_manifest(meta["_hermes_ready_manifest"]), meta["_hermes_ready_hash"],
+            policy_version=config.policy_version,
+        )
+        case.observations.append({
+            "scenario": "v2_media_invariant_isolated", "post_id": failed_id,
+            "healthy_post_id": healthy_id, "failure_code": diagnostic["failure_code"],
+            "retained_media_ids": sorted(confirmed_ids), "sibling_ready": True,
+        })
+
+
 def test_v1_listicle_targets_manifest_apply_and_checklist_reach_ready(wordpress_e2e_case, monkeypatch):
     import unicornio_editor.media.search as search
 

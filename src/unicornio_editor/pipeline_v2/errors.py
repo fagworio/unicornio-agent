@@ -15,6 +15,7 @@ class StageError(RuntimeError):
         failure_class: str | None = None,
         retryable: bool | None = None,
         http_status: int | None = None,
+        failure_code: str | None = None,
     ):
         super().__init__(detail)
         self.blocker = blocker
@@ -25,3 +26,4 @@ class StageError(RuntimeError):
         self.failure_class = failure_class
         self.retryable = retryable
         self.http_status = http_status
+        self.failure_code = failure_code

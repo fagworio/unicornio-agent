@@ -6,7 +6,10 @@ from typing import Any, Callable
 from urllib.parse import urlsplit, urlunsplit
 
 from ..content_quality import _keyword_in_text, rendered_text
-from .classifier import MEDIA_BLOCKERS, blocker_for_gate, classify, classify_stage_error, editorial_decision
+from .classifier import (
+    MEDIA_BLOCKERS, OPERATIONAL_BLOCKERS, blocker_for_gate, classify,
+    classify_stage_error, editorial_decision, internal_result_diagnostic,
+)
 from .errors import StageError
 from .model import (
     BlockerCode,
@@ -93,8 +96,25 @@ class PipelineRunner:
     def run_one(self, post_id: int, context: dict[str, Any]) -> Outcome:
         previous = self.state_store.load(post_id)
         context = context if isinstance(context, dict) else {}
+        for key in ("_v2_failure", "_v2_operation", "_v2_media_upload_started", "_v2_media_upload_confirmed"):
+            context.pop(key, None)
+
+        def note_stage_error(exc: StageError) -> None:
+            if exc.blocker not in OPERATIONAL_BLOCKERS:
+                return
+            cause = exc.__cause__
+            code = exc.failure_code or {
+                BlockerCode.PROVIDER_ERROR: "provider_failure",
+                BlockerCode.WORDPRESS_ERROR: "wordpress_failure",
+            }.get(exc.blocker, "cause_unknown")
+            context["_v2_failure"] = {
+                "failure_stage": exc.phase.value,
+                "failure_code": code,
+                "exception_type": type(cause if cause is not None else exc).__name__,
+            }
 
         def call_stage(name: str, stage: Callable[..., Any], *args: Any) -> Any:
+            context["_v2_operation"] = name
             started_at = monotonic()
             try:
                 return stage(*args)
@@ -191,6 +211,7 @@ class PipelineRunner:
                 context["draft"] = editorial
                 context["editorial_source_run_id"] = str(context.get("v2_run_id") or "")
             except StageError as exc:
+                note_stage_error(exc)
                 editorial = {}
                 outcome = classify_stage_error(previous, exc, **self._policy())
                 self.state_store.commit(post_id, self._next_state(previous, editorial, previous.media, outcome))
@@ -290,6 +311,7 @@ class PipelineRunner:
                     current_no_progress = media_base_no_progress + 1
                 outcome = classify(previous, editorial, media, validation, no_progress=current_no_progress, **self._policy())
             except StageError as exc:
+                note_stage_error(exc)
                 media_stage_error = exc.phase is Phase.MEDIA
                 recovered_media = exc.media_progress
                 if media_stage_error and exc.blocker in MEDIA_BLOCKERS:
@@ -365,6 +387,9 @@ class PipelineRunner:
                     validation,
                     previous_media=previous.media,
                 )
+        if outcome.blocker is BlockerCode.INTERNAL_ERROR and "_v2_failure" not in context:
+            context["_v2_failure"] = internal_result_diagnostic(editorial, validation or {}, outcome)
+        context["_v2_operation"] = "state_commit"
         self.state_store.commit(
             post_id,
             self._next_state(
