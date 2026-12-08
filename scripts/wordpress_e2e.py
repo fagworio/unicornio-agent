@@ -146,6 +146,7 @@ POST_FIXTURES = {
     "v1_publisher_no_ready_state": ("pending", False),
     "v1_batch_deferred_sibling": ("pending", False),
     "v1_listicle_targets_ready": ("pending", False),
+    "v1_retained_media_rejected": ("pending", False),
     "v1_layout_blocked": ("pending", False),
     "v1_layout_ready": ("pending", False),
     "media_pipeline_retry": ("pending", False),

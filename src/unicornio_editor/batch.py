@@ -944,12 +944,28 @@ def merge_media_manifest_into_editorial(
     posts = payload.get("posts")
     if not isinstance(posts, list):
         raise BatchError("media.manifest.json precisa conter posts[]")
-    by_post = {
-        int(row["post_id"]): row
-        for row in posts
-        if isinstance(row, dict)
-        and isinstance(row.get("post_id"), int)
-    }
+    by_post = {}
+    for row in posts:
+        post_id = row.get("post_id") if isinstance(row, dict) else None
+        if type(post_id) is not int or post_id < 1 or post_id in by_post:
+            raise BatchError("manifest de mídia contém post_id inválido ou duplicado")
+        by_post[post_id] = row
+    rejected_by_post = {}
+    rejections = payload.get("rejected_posts", [])
+    if not isinstance(rejections, list):
+        raise BatchError("rejeições do manifest de mídia inválidas")
+    for row in rejections:
+        post_id = row.get("post_id") if isinstance(row, dict) else None
+        if (
+            type(post_id) is not int or post_id < 1 or post_id in by_post or post_id in rejected_by_post
+            or row.get("error_code") != "retained_media_input_invalid"
+            or row.get("field") not in _RETAINED_MEDIA_FIELDS
+        ):
+            raise BatchError("manifest de mídia contém rejeição inválida ou conflitante")
+        rejected_by_post[post_id] = {
+            "error_code": row["error_code"],
+            "reason": f"referências de mídia retida inválidas: {row['field']}",
+        }
     merged_items: list[dict[str, Any]] = []
     report: dict[str, Any] = {
         "manifest": str(source),
@@ -961,10 +977,14 @@ def merge_media_manifest_into_editorial(
         "rejected_candidates": 0,
         "layout_blocked": [],
         "normalization": [],
+        "rejected_posts": sorted(rejected_by_post),
     }
     for raw_item in batch.get("items") or []:
         item = dict(raw_item)
         item.pop("post_validation_media_query", None)
+        post_id = int(item["post_id"])
+        if post_id in rejected_by_post:
+            item["media_assembly_error"] = rejected_by_post[post_id]
         if item.get("defaults_error") or item.get("media_assembly_error"):
             merged_items.append(item)
             continue
@@ -975,7 +995,6 @@ def merge_media_manifest_into_editorial(
             report["unchanged"] += 1
             merged_items.append(item)
             continue
-        post_id = int(item["post_id"])
         media_row = by_post.get(post_id) or {}
         subject = str(media_row.get("subject") or "").strip()
         query = str(media_row.get("query") or subject).strip()
@@ -1347,6 +1366,36 @@ def load_vision_batch(path: Path | str) -> dict[str, Any]:
     }
 
 
+_RETAINED_MEDIA_FIELDS = (
+    "existing_media_ids", "existing_media_urls", "excluded_direct_image_urls", "existing_media_phashes",
+)
+
+
+def _invalid_retained_media_field(item: dict[str, Any]) -> str | None:
+    ids = item.get("existing_media_ids", [])
+    if (
+        not isinstance(ids, list) or len(ids) > MEDIA_BATCH_MAX_INLINE_TARGETS
+        or any(type(media_id) is not int or media_id <= 0 for media_id in ids)
+    ):
+        return "existing_media_ids"
+    for field in ("existing_media_urls", "excluded_direct_image_urls"):
+        urls = item.get(field, [])
+        if (
+            not isinstance(urls, list) or len(urls) > MEDIA_BATCH_MAX_INLINE_TARGETS
+            or any(not isinstance(url, str) or not url.startswith(("https://", "http://")) or len(url) > 2048
+                   for url in urls)
+        ):
+            return field
+    phashes = item.get("existing_media_phashes", {})
+    if (
+        not isinstance(phashes, dict) or set(phashes) != set(item.get("existing_media_urls", []))
+        or any(not isinstance(value, str) or not re.fullmatch(r"[0-9a-f]{16}", value, re.IGNORECASE)
+               for value in phashes.values())
+    ):
+        return "existing_media_phashes"
+    return None
+
+
 def load_media_resolve_batch(path: Path | str) -> dict[str, Any]:
     """Load the deterministic media-resolution envelope.
 
@@ -1368,6 +1417,7 @@ def load_media_resolve_batch(path: Path | str) -> dict[str, Any]:
     if len(items) > 2:
         raise BatchError("batch de midia aceita no maximo 2 posts")
     normalized: list[dict[str, Any]] = []
+    rejected: list[dict[str, Any]] = []
     seen: set[int] = set()
     for position, item in enumerate(items):
         if not isinstance(item, dict):
@@ -1406,20 +1456,11 @@ def load_media_resolve_batch(path: Path | str) -> dict[str, Any]:
         existing_urls = item.get("existing_media_urls", [])
         existing_phashes = item.get("existing_media_phashes", {})
         excluded_direct_urls = item.get("excluded_direct_image_urls", [])
-        if (
-            not isinstance(existing_ids, list) or len(existing_ids) > MEDIA_BATCH_MAX_INLINE_TARGETS
-            or any(type(media_id) is not int or media_id <= 0 for media_id in existing_ids)
-            or any(
-                not isinstance(urls, list) or len(urls) > MEDIA_BATCH_MAX_INLINE_TARGETS
-                or any(not isinstance(url, str) or not url.startswith(("https://", "http://")) or len(url) > 2048
-                       for url in urls)
-                for urls in (existing_urls, excluded_direct_urls)
-            )
-            or not isinstance(existing_phashes, dict) or set(existing_phashes) != set(existing_urls)
-            or any(not isinstance(value, str) or not re.fullmatch(r"[0-9a-f]{16}", value, re.IGNORECASE)
-                   for value in existing_phashes.values())
-        ):
-            raise BatchError(f"referências de mídia retida inválidas no post {post_id}")
+        if field := _invalid_retained_media_field(item):
+            rejected.append({
+                "post_id": post_id, "error_code": "retained_media_input_invalid", "field": field,
+            })
+            continue
         image_counts: dict[str, int | None] = {}
         for field in ("required_inline_images", "inline_deficit"):
             value = item.get(field)
@@ -1518,7 +1559,8 @@ def load_media_resolve_batch(path: Path | str) -> dict[str, Any]:
             **image_counts,
             **({"targets": normalized_targets} if normalized_targets is not None else {}),
         })
-    return {"schema_version": BATCH_SCHEMA_VERSION, "batch_id": batch_id, "posts": normalized}
+    return {"schema_version": BATCH_SCHEMA_VERSION, "batch_id": batch_id, "posts": normalized,
+            **({"rejected_posts": rejected} if rejected else {})}
 
 
 def new_batch_id() -> str:

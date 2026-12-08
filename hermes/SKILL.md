@@ -68,6 +68,11 @@ o bloqueio individual e deixar os demais seguirem. Não reescreva a entrada
 ou invente títulos de seção para forçar a busca. Em `credit_only`, matérias
 com vários jogos e H2 próprios podem usar os parágrafos existentes como
 alvos de Vision, sem virar listas. A política estrita não é afrouxada.
+Se o resolver retornar `rejected_posts`, o manifest guarda os bloqueios por ID.
+Não remova essas entradas nem use um plano anterior para esses posts. Use o
+`apply-batch` com o manifest do mesmo lote para registrar cada bloqueio e
+avançar os demais. Se todos forem rejeitados, `status=blocked` não significa
+que o lote dispensa mídia; registre os bloqueios e continue a fila.
 Se houver `vision_batch_file` no resultado da busca, execute
 `vision-batch` antes do `apply`. Candidatas `vision_pending` no V1
 (`MEDIA_SOURCE_POLICY=credit_only`) não entram nesse arquivo: o `apply-batch`

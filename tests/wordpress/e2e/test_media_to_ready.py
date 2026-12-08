@@ -475,6 +475,8 @@ def test_v1_listicle_targets_manifest_apply_and_checklist_reach_ready(wordpress_
         "thumbnail_url": "https://i.ytimg.com/forbidden-thumbnail.jpg",
     } if identifier == video_id else None)
     case = wordpress_e2e_case
+    rejected_id = case.post_id("v1_retained_media_rejected")
+    rejected_before = case.client.get_post(rejected_id)
     with ControlledSource() as source:
         source_url = f"{source.base_url}/article"
         post_id = case.post_id("v1_listicle_targets_ready")
@@ -529,7 +531,19 @@ def test_v1_listicle_targets_manifest_apply_and_checklist_reach_ready(wordpress_
             "results": [{"post_id": post_id, "status": "ok", "editorial": editorial}],
         }
         media_input = build_media_resolve_batch_input(editorial_request, case.root)
-        media_batch = load_media_resolve_batch(media_input["path"])
+        media_path = Path(media_input["path"])
+        raw_media = json.loads(media_path.read_text())
+        raw_media["posts"].insert(0, {
+            "post_id": rejected_id, "subject": "blocked must never reach discovery",
+            "existing_media_urls": ["https://wp.test/retained.webp"],
+        })
+        media_path.write_text(json.dumps(raw_media))
+        media_batch = load_media_resolve_batch(media_path)
+        assert media_batch["rejected_posts"][0]["field"] == "existing_media_phashes"
+        rejected_ledger = case.root / "backups" / str(rejected_id) / "editorial.partial.json"
+        rejected_ledger.parent.mkdir(parents=True, exist_ok=True)
+        rejected_ledger.write_text(json.dumps({"accepted_media": [{"media_id": 123}]}))
+        ledger_bytes = rejected_ledger.read_bytes()
         assert len(media_batch["posts"][0]["targets"]) == 3
 
         def controlled_list_search(queries, *, accept=None, **_kwargs):
@@ -566,16 +580,22 @@ def test_v1_listicle_targets_manifest_apply_and_checklist_reach_ready(wordpress_
         manifest_path = case.root / "work" / "batches" / prepared["batch_id"] / "media.manifest.json"
         assert len(resolved["posts"][0]["targets"]) == 3
         assert manifest_path.is_file()
+        assert json.loads(manifest_path.read_text())["rejected_posts"] == media_batch["rejected_posts"]
 
         editorial_output = manifest_path.with_name("editorial.output.json")
         editorial_output.write_text(json.dumps(editorial_request, ensure_ascii=False), encoding="utf-8")
         batch = load_editorial_batch(editorial_output)
         batch = resolve_batch_editorial_defaults(case.client, batch)
+        batch["items"].insert(0, {
+            "post_id": rejected_id, "status": "ok",
+            "editorial": {**batch["items"][0]["editorial"], "media_plan": [{"previous_plan": True}]},
+        })
         batch, assembly = merge_media_manifest_into_editorial(
             batch, manifest_path, media_source_policy=config.media_source_policy
         )
         assert assembly["assembled"] == 1, assembly
-        planned = batch["items"][0]["editorial"]["media_plan"]
+        assert assembly["rejected_posts"] == [rejected_id]
+        planned = batch["items"][1]["editorial"]["media_plan"]
         assert len(planned) == 3
         assert len([item for item in planned if not item["is_featured"]]) == 2
         assert {item["item_identity"] for item in planned if not item["is_featured"]} == {
@@ -585,7 +605,15 @@ def test_v1_listicle_targets_manifest_apply_and_checklist_reach_ready(wordpress_
         applied = _apply_editorial_batch(
             case.client, config, case.root, batch, dry_run=False, compact=False
         )
-        result = applied["posts"][0]
+        rejected, result = applied["posts"]
+        assert rejected["status"] == "preflight_blocked", rejected
+        assert rejected["error_code"] == "retained_media_input_invalid"
+        assert rejected["wordpress_changed"] is False
+        assert applied["session"]["posts_touched"] == [post_id]
+        rejected_after = case.client.get_post(rejected_id)
+        assert _snapshot(rejected_after) == _snapshot(rejected_before)
+        assert rejected_after["meta"] == rejected_before["meta"]
+        assert rejected_ledger.read_bytes() == ledger_bytes
         post = case.client.get_post(post_id)
         snapshot = _snapshot(post)
         raw = str(((post.get("content") or {}).get("raw") or ""))
@@ -610,6 +638,8 @@ def test_v1_listicle_targets_manifest_apply_and_checklist_reach_ready(wordpress_
         case.observations.append({
             "scenario": "v1_listicle_targets_ready",
             "post_id": post_id,
+            "retained_blocked_post_id": rejected_id,
+            "retained_blocker": rejected["error_code"],
             "targets": len(media_batch["posts"][0]["targets"]),
             "inline_readback": raw.count("<img"),
             "ready_state": snapshot["ready_state"],

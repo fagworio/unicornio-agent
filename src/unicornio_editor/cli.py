@@ -2111,6 +2111,7 @@ def _resolve_media_batch(
     attempt_id: str = "",
     v1_visual_fallback: bool = False,
     v1_recovery_deadline: float | None = None,
+    persist_artifacts: bool = True,
 ) -> dict[str, Any]:
     """Resolve media for all posts without another Hermes/LLM turn.
 
@@ -2842,6 +2843,7 @@ def _resolve_media_batch(
         "batch_id": batch["batch_id"],
         "count": len(output),
         "posts": output,
+        **({"rejected_posts": batch["rejected_posts"]} if batch.get("rejected_posts") else {}),
         "vision_items": vision_items,
         "economics": {
             "posts": len(output),
@@ -2867,27 +2869,30 @@ def _resolve_media_batch(
         llm_requests=0,
         tool_calls=1,
     )
-    audit_payload = {
-        **result,
-        "posts": [
-            {**post, "audit_candidates": post["audit_candidates"]}
-            for post in output
-        ],
-    }
-    audit = _write_audit(
-        root / "work" / "batches" / batch["batch_id"] / "media.manifest.json",
-        audit_payload,
-    )
-    result["audit"] = audit
-    if vision_items:
-        result["vision_batch_file"] = _write_audit(
-            root / "work" / "batches" / batch["batch_id"] / "vision.input.json",
-            {
-                "schema_version": batch["schema_version"],
-                "batch_id": batch["batch_id"],
-                "items": vision_items,
-            },
+    if persist_artifacts:
+        audit_payload = {
+            **result,
+            "posts": [
+                {**post, "audit_candidates": post["audit_candidates"]}
+                for post in output
+            ],
+        }
+        audit = _write_audit(
+            root / "work" / "batches" / batch["batch_id"] / "media.manifest.json",
+            audit_payload,
         )
+        if batch.get("rejected_posts") and not audit:
+            raise WorkflowError("não foi possível persistir as rejeições de mídia do lote")
+        result["audit"] = audit
+        if vision_items:
+            result["vision_batch_file"] = _write_audit(
+                root / "work" / "batches" / batch["batch_id"] / "vision.input.json",
+                {
+                    "schema_version": batch["schema_version"],
+                    "batch_id": batch["batch_id"],
+                    "items": vision_items,
+                },
+            )
     if not full:
         result["posts"] = [
             {key: value for key, value in post.items() if key != "audit_candidates"}
@@ -2937,6 +2942,7 @@ def _resolve_media_targets_batch(
             root,
             {"schema_version": batch["schema_version"], "batch_id": batch["batch_id"], "posts": rows},
             full=True,
+            persist_artifacts=False,
             allow_reuse=allow_reuse,
             excluded_urls=excluded_urls,
             excluded_source_page_urls=excluded_source_page_urls,
@@ -2997,6 +3003,7 @@ def _resolve_media_targets_batch(
                     "posts": [request],
                 },
                 full=True,
+                persist_artifacts=False,
                 allow_reuse=allow_reuse,
                 excluded_urls=excluded_urls,
                 excluded_source_page_urls=excluded_source_page_urls,
@@ -3090,6 +3097,7 @@ def _resolve_media_targets_batch(
         "batch_id": batch["batch_id"],
         "count": len(output),
         "posts": output,
+        **({"rejected_posts": batch["rejected_posts"]} if batch.get("rejected_posts") else {}),
         "vision_items": all_vision_items,
         "economics": economics,
     }
@@ -3097,6 +3105,8 @@ def _resolve_media_targets_batch(
         root / "work" / "batches" / batch["batch_id"] / "media.manifest.json",
         result,
     )
+    if batch.get("rejected_posts") and not audit:
+        raise WorkflowError("não foi possível persistir as rejeições de mídia do lote")
     result["audit"] = audit
     if all_vision_items:
         result["vision_batch_file"] = _write_audit(
@@ -3130,6 +3140,16 @@ def _resolve_media_batch_dispatch(
     full: bool = False,
 ) -> dict[str, Any]:
     """Route listicle target envelopes through item-scoped discovery."""
+    if not batch["posts"] and batch.get("rejected_posts"):
+        result = {
+            **batch, "status": "blocked", "count": 0, "vision_items": [],
+        }
+        result["audit"] = _write_audit(
+            root / "work" / "batches" / batch["batch_id"] / "media.manifest.json", result,
+        )
+        if not result["audit"]:
+            raise WorkflowError("não foi possível persistir as rejeições de mídia do lote")
+        return result
     if getattr(config, "v1_original_cover_only", False):
         outdated = [
             str(post["post_id"]) for post in batch.get("posts") or []
@@ -5893,7 +5913,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 result["items"] = items
         elif args.command == "media-resolve-batch":
             batch = load_media_resolve_batch(args.batch_file)
-            cycle_ids = [row["post_id"] for row in batch["posts"]]
+            cycle_ids = [row["post_id"] for row in (*batch["posts"], *batch.get("rejected_posts", []))]
             previous_batch = os.environ.get("UNICORNIO_BATCH_ID")
             previous_stage = os.environ.get("UNICORNIO_BATCH_STAGE")
             os.environ["UNICORNIO_BATCH_ID"] = batch["batch_id"]

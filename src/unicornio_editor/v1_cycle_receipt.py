@@ -39,6 +39,7 @@ _CODES = {
     "multi_game_media_targets_unbound", "multi_game_media_slots_unavailable",
     "list_media_items_mismatch", "v1_deferral_invalid", "invalid_v1_deferral",
     "partial_resume_subject_changed", "partial_resume_editorial_changed",
+    "retained_media_input_invalid",
     "featured_inline_repair_source_changed",
     "ready_readback_mismatch", "post_lock_blocked", "epoch_protected_transaction",
     "editorial_provider_retry", "editorial_needs_retry", "editorial_layout_retry",
