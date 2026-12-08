@@ -6,7 +6,7 @@ import pytest
 
 from unicornio_editor import cli
 from unicornio_editor.batch import (
-    BatchError, load_media_resolve_batch, merge_media_manifest_into_editorial,
+    BatchError, MEDIA_BATCH_MAX_EXCLUDED_URLS, load_media_resolve_batch, merge_media_manifest_into_editorial,
 )
 
 
@@ -22,7 +22,10 @@ def _input(post_id, **extra):
 @pytest.mark.parametrize(("field", "invalid"), [
     ("existing_media_ids", [True]),
     ("existing_media_urls", ["invalid"]),
-    ("excluded_direct_image_urls", [f"https://wp.test/{index}" for index in range(13)]),
+    ("excluded_direct_image_urls", ["file:///not-a-web-url"]),
+    ("excluded_direct_image_urls", [
+        f"https://wp.test/{index}" for index in range(MEDIA_BATCH_MAX_EXCLUDED_URLS + 1)
+    ]),
     ("existing_media_phashes", {"https://wp.test/1.webp": "1" * 16}),
 ])
 def test_reports_invalid_field_without_discarding_sibling(tmp_path, field, invalid):

@@ -2891,6 +2891,24 @@ def test_v1_cover_duplicate_repair_fills_one_slot_and_preserves_sibling(wordpres
         repeat_path, repeat = image_asset("Hollow-Knight-Silksong-derived-cover", 1, (800, 450))
         variant = cover["media_details"]["sizes"]["medium"]["source_url"]
         assert variant != cover["source_url"]
+        # Model registered sizes from a theme/plugin without changing WP.
+        # They are exclusion identities only; no rendition is fetched.
+        extra_sizes = {
+            f"theme-{i}": {"source_url": cover["source_url"].removesuffix(".webp") + f"-theme-{i}.webp"}
+            for i in range(16)
+        }
+        original_get_media = case.client.get_media
+
+        def get_media_with_theme_sizes(media_id, **kwargs):
+            result = original_get_media(media_id, **kwargs)
+            if media_id != cover["id"]:
+                return result
+            details = result["media_details"]
+            return {**result, "media_details": {
+                **details, "sizes": {**details["sizes"], **extra_sizes},
+            }}
+
+        monkeypatch.setattr(case.client, "get_media", get_media_with_theme_sizes)
         duplicate_html = (
             f'<figure><img src="{variant}" alt="Hollow Knight Silksong" />'
             '<figcaption>Crédito: Team Cherry.</figcaption></figure>'
@@ -2950,6 +2968,13 @@ def test_v1_cover_duplicate_repair_fills_one_slot_and_preserves_sibling(wordpres
         assert all(row["needed"] == 1 and not row["featured_required"] for row in requests.values()), requests
         assert {cover["source_url"], variant} <= set(requests[stale_id]["excluded_direct_image_urls"])
         assert requests[post_id]["existing_media_ids"] == [inline["id"]]
+        from unicornio_editor.batch import load_media_resolve_batch
+
+        parsed = load_media_resolve_batch(Path(requested["path"]))
+        assert {row["post_id"] for row in parsed["posts"]} == {stale_id, post_id}
+        assert not parsed.get("rejected_posts")
+        for row in parsed["posts"]:
+            assert {size["source_url"] for size in extra_sizes.values()} <= set(row["excluded_direct_image_urls"])
         assert {distinct_url, cover["source_url"], variant} <= set(requests[post_id]["excluded_direct_image_urls"])
         assert journal.read_bytes() == checkpoint_before
         directory = case.root / "work" / "batches" / batch_id

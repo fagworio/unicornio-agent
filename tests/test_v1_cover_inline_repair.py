@@ -46,6 +46,7 @@ def test_confirmed_cover_is_not_counted_and_only_missing_inline_is_requested(tmp
         batch_directory,
         build_media_resolve_batch_input,
         load_editorial_batch,
+        load_media_resolve_batch,
         normalize_batch_featured_repeat,
     )
 
@@ -68,11 +69,12 @@ def test_confirmed_cover_is_not_counted_and_only_missing_inline_is_requested(tmp
             },
         }],
     }
+    variants = [f"https://site.example/media/capa-{index}.webp" for index in range(1, 17)]
     context = {
         "batch_id": "cover-repeat", "post_id": 40, "cleaned_html": body,
         "title": "Hollow Knight Silksong mostra sua nova aventura",
         "entities": ["hollow", "knight", "silksong"],
-        "featured": {"action": "preserve", "source_url": COVER},
+        "featured": {"action": "preserve", "source_url": COVER, "variant_urls": variants},
         "queue_source_signature": signature,
     }
     envelope = directory / "post-40.json"
@@ -88,7 +90,10 @@ def test_confirmed_cover_is_not_counted_and_only_missing_inline_is_requested(tmp
     request = build_media_resolve_batch_input(batch, tmp_path)["posts"][0]
     assert request["inline_deficit"] == request["needed"] == 1
     assert not request["featured_required"]
-    assert request["excluded_direct_image_urls"] == [COVER]
+    resolved = load_media_resolve_batch(directory / "media.input.json")
+    assert resolved["posts"][0]["excluded_direct_image_urls"] == [COVER, *variants]
+    assert request["excluded_direct_image_urls"] == [COVER, *variants]
+    assert not resolved.get("rejected_posts")
     assert json.loads(envelope.read_text())["cleaned_html"] == body
 
 

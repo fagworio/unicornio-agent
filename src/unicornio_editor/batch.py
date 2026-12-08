@@ -73,6 +73,8 @@ from .workflow import (
 BATCH_SCHEMA_VERSION = 1
 MEDIA_BATCH_REPLACEMENT_RESERVE = 2
 MEDIA_BATCH_MAX_INLINE_TARGETS = 12
+# Exclusions include verified WordPress renditions, not just one URL per slot.
+MEDIA_BATCH_MAX_EXCLUDED_URLS = 128
 V1_LAYOUT_BLOCK_CODES = frozenset({"insufficient_paragraph_slots", "insufficient_substantive_paragraphs"})
 _BATCH_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,95}$")
 _EDITORIAL_FAILURE_CLASSES = frozenset({
@@ -1378,10 +1380,13 @@ def _invalid_retained_media_field(item: dict[str, Any]) -> str | None:
         or any(type(media_id) is not int or media_id <= 0 for media_id in ids)
     ):
         return "existing_media_ids"
-    for field in ("existing_media_urls", "excluded_direct_image_urls"):
+    for field, limit in (
+        ("existing_media_urls", MEDIA_BATCH_MAX_INLINE_TARGETS),
+        ("excluded_direct_image_urls", MEDIA_BATCH_MAX_EXCLUDED_URLS),
+    ):
         urls = item.get(field, [])
         if (
-            not isinstance(urls, list) or len(urls) > MEDIA_BATCH_MAX_INLINE_TARGETS
+            not isinstance(urls, list) or len(urls) > limit
             or any(not isinstance(url, str) or not url.startswith(("https://", "http://")) or len(url) > 2048
                    for url in urls)
         ):
