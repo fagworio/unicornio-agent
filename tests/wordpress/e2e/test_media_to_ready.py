@@ -3019,11 +3019,12 @@ def test_v1_fresh_media_recovers_after_visual_rejection(wordpress_e2e_case, monk
 
         batch_id = "fresh-recovery"
         assert prepare_batch(case.client, config, case.root, [post_id], batch_id=batch_id)["prepared"] == 1
-        editorial["cleaned_html"] = "<p>&nbsp;</p>" + editorial["cleaned_html"]
+        spacer = "<p><span><strong>&nbsp;</strong><br /></span></p>"
+        editorial["cleaned_html"] = spacer + editorial["cleaned_html"]
         item = {"post_id": post_id, "status": "ok", "editorial": editorial}
         normalize_batch_editorial_copy({"batch_id": batch_id, "results": [item]}, case.root)
         assert "empty_paragraphs_removed" in item["normalizations"]
-        assert not editorial["cleaned_html"].startswith("<p>&nbsp;</p>")
+        assert spacer not in editorial["cleaned_html"]
         request = build_media_resolve_batch_input({
             "batch_id": batch_id, "results": [item],
         }, case.root)["posts"][0]

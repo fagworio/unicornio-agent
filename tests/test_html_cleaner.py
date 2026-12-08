@@ -1,6 +1,6 @@
 import unittest
 
-from unicornio_editor.html_cleaner import clean_html, remove_empty_paragraphs
+from unicornio_editor.html_cleaner import clean_html, has_empty_paragraphs, remove_empty_paragraphs
 
 
 class HtmlCleanerTests(unittest.TestCase):
@@ -25,6 +25,30 @@ class HtmlCleanerTests(unittest.TestCase):
         content = "<P> &nbsp;<BR />&#xA0; </P>\n" + kept + "<p>\n&#160; </p>"
         self.assertEqual(remove_empty_paragraphs(content), "\n" + kept)
 
+    def test_removes_formatted_spacers_without_reserializing_wp_body(self):
+        kept = (
+            '<!-- wp:paragraph --><p><br></p><!-- /wp:paragraph -->'
+            '<p id="secao"><br></p><p><span title="âncora"></span></p>'
+            '<p><a href="/fonte?a=1&amp;b=2">Fonte</a></p>'
+            '<p><strong>Texto &amp; contexto.</strong></p>'
+            '<figure><img src="https://exemplo.test/a.webp" alt="Cena">'
+            '<figcaption>Crédito &amp; legenda</figcaption></figure>'
+            '<p><span><em></span></em></p>'
+        )
+        dirty = '<p><span><strong>&nbsp;</strong><br /></span></p>' + kept + '<p>&#160;</p>'
+        result = remove_empty_paragraphs(dirty)
+        self.assertEqual(result, kept)
+        self.assertEqual(remove_empty_paragraphs(result), result)
+
+    def test_gate_ignores_protected_markup_but_rejects_real_spacers(self):
+        kept = (
+            '<!-- <p></p> --><pre><p></p></pre><p id="secao"><br></p>'
+            '<!-- wp:paragraph --><p><br></p><!-- /wp:paragraph -->'
+        )
+        self.assertFalse(has_empty_paragraphs(kept))
+        self.assertTrue(has_empty_paragraphs(kept + '<p>&#xA0;<br /></p>'))
+        self.assertTrue(has_empty_paragraphs('<!-- wp:separator /--><p></p>'))
+
     def test_removes_paragraph_left_empty_after_imported_image_cleanup(self):
         cleaned = clean_html('<p><img src="legacy.jpg"></p><p>Texto da notícia.</p>')
         self.assertEqual(cleaned, "<p></p><p>Texto da notícia.</p>")
@@ -39,6 +63,20 @@ class HtmlCleanerTests(unittest.TestCase):
             result,
             '<a class="link">Link</a><a href="https://example.com" target="_blank">Seguro</a>',
         )
+
+    def test_malformed_urls_do_not_abort_cleanup_of_the_article(self):
+        result = clean_html(
+            '<p><a href="https://[invalid">Texto do link</a> '
+            '<a href="/fonte">Fonte íntegra</a></p>'
+            '<figure><img src="https://[invalid"><figcaption>Crédito textual</figcaption></figure>'
+            '[caption]<img src="https://[invalid">Legenda externa[/caption]'
+            '<figure><img src="https://example.test/valid.webp"></figure>'
+        )
+        self.assertIn('<a>Texto do link</a>', result)
+        self.assertIn('<a href="/fonte">Fonte íntegra</a>', result)
+        self.assertIn('<figcaption>Crédito textual</figcaption>', result)
+        self.assertIn('https://example.test/valid.webp', result)
+        self.assertNotIn('https://[invalid', result)
 
     def test_removes_old_canonical_cta_and_source(self):
         result = clean_html(

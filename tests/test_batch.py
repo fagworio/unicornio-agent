@@ -1949,6 +1949,58 @@ class BatchContextTests(unittest.TestCase):
         self.assertIsInstance(editorial["seo"], dict)
         self.assertFalse(editorial["needs_trailer"])
 
+    def test_unrenderable_source_and_deleted_post_do_not_block_sibling(self):
+        class ChangedClient(BatchClient):
+            def get_post(self, post_id):
+                if post_id == 2:
+                    raise WordPressError("deleted", status_code=404, api_code="rest_post_invalid_id")
+                return super().get_post(post_id)
+
+        malformed = _post(1, "Videogame")
+        malformed["content"] = {"raw": "<span>" * 1500 + "Texto" + "</span>" * 1500}
+        valid = _post(3, "Videogame")
+        valid["content"] = {"raw": '<p><a href="/fonte">Fonte íntegra</a> e texto.</p>'}
+        client = ChangedClient({1: malformed, 3: valid})
+        config = Config("wordpress", "http://wp.test", "/wp-json/wp/v2", dry_run=False)
+        batch = {"schema_version": 1, "batch_id": "defaults-isolation", "items": [
+            {"post_id": post_id, "status": "ok", "editorial": {
+                "cleaned_html": None, "seo": {"title": "Videogame", "focus_keyword": "videogame"},
+            }} for post_id in (1, 2, 3)
+        ]}
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            resolved = resolve_batch_editorial_defaults(client, batch, root=root, config=config)
+            self.assertEqual(resolved["items"][2]["editorial"]["cleaned_html"], valid["content"]["raw"])
+            manifest = root / "media.manifest.json"
+            manifest.write_text(json.dumps({"batch_id": batch["batch_id"], "schema_version": 1, "posts": []}))
+            merged, _ = merge_media_manifest_into_editorial(resolved, manifest)
+
+            def healthy_apply(*args, **kwargs):
+                kwargs["on_work_started"]()
+                return {"post_id": args[3], "status": "ready", "wordpress_changed": True}
+
+            with mock.patch("unicornio_editor.cli.validate_editorial", return_value={}), mock.patch(
+                "unicornio_editor.cli.apply_editorial", side_effect=healthy_apply
+            ) as applied:
+                result = _apply_editorial_batch(client, config, root, merged, dry_run=False, compact=True)
+        self.assertEqual([outcome["status"] for outcome in result["posts"]], [
+            "preflight_error", "preflight_error", "ready",
+        ])
+        self.assertEqual([outcome["error_code"] for outcome in result["posts"][:2]], [
+            "html_cleanup_failed", "post_unavailable",
+        ])
+        self.assertEqual(result["session"]["posts_touched"], [3])
+        self.assertEqual(applied.call_args.args[3], 3)
+
+    def test_defaults_preserves_global_wordpress_unavailability(self):
+        client = mock.Mock()
+        client.get_post.side_effect = WordPressError("service unavailable", status_code=503)
+        with self.assertRaises(WordPressError):
+            resolve_batch_editorial_defaults(client, {"items": [
+                {"post_id": 1, "editorial": {}}, {"post_id": 2, "editorial": {}},
+            ]})
+        self.assertEqual(client.get_post.call_count, 1)
+
     def test_media_manifest_does_not_promote_ambiguous_candidate(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -1984,7 +2036,7 @@ def test_fresh_copy_cleanup_preserves_anchors_and_partial_binding(tmp_path):
     batch_id = "fresh-copy"
     directory = batch_directory(tmp_path, batch_id)
     directory.mkdir(parents=True)
-    body = '<p>Texto</p><p>&nbsp;</p><p id="anchor"></p><pre><p></p></pre><p>Continuação</p>'
+    body = '<p>Texto</p><p><span>&nbsp;</span></p><p id="anchor"></p><pre><p></p></pre><p>Continuação</p>'
     results = []
     for post_id, overrides in [
         (1, {}), (2, {"partial_resume": []}), (3, {"fresh_media_layout_source": False}),
@@ -1996,6 +2048,6 @@ def test_fresh_copy_cleanup_preserves_anchors_and_partial_binding(tmp_path):
             "site_relevance": {"decision": "process"}, "cleaned_html": body, "media_plan": [],
         }})
     normalize_batch_editorial_copy({"batch_id": batch_id, "results": results}, tmp_path)
-    assert results[0]["editorial"]["cleaned_html"] == body.replace("<p>&nbsp;</p>", "")
+    assert results[0]["editorial"]["cleaned_html"] == body.replace("<p><span>&nbsp;</span></p>", "")
     assert results[0]["normalizations"] == ["empty_paragraphs_removed"]
     assert all(item["editorial"]["cleaned_html"] == body for item in results[1:])

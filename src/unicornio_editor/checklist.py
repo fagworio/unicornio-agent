@@ -20,7 +20,7 @@ from urllib.parse import urlsplit, urlunsplit
 from .config import Config
 from .content_quality import ContentQualityError, minimum_image_count, validate_content_quality, word_count
 from .editorial_schema import EditorialValidationError, validate_editorial
-from .html_cleaner import EMPTY_PARAGRAPH_RE
+from .html_cleaner import has_empty_paragraphs
 from .language import editorial_language_report
 from .list_quality import ListContentError, list_item_media_coverage, validate_list_content
 from .media.vision_gate import (
@@ -73,7 +73,7 @@ def _html_semantics_errors(content: str) -> list[str]:
         if level > previous + 1:
             errors.append(f"salto de H{previous} para H{level}")
         previous = level
-    if EMPTY_PARAGRAPH_RE.search(str(content or "")):
+    if has_empty_paragraphs(str(content or "")):
         errors.append("parágrafo vazio")
     return errors
 

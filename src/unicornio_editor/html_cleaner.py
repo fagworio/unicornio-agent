@@ -5,10 +5,10 @@ from __future__ import annotations
 import re
 import unicodedata
 from dataclasses import dataclass, field
-from html import escape
+from html import escape, unescape
 from html.parser import HTMLParser
 from typing import Union
-from urllib.parse import urlparse
+from urllib.parse import ParseResult, urlparse
 
 
 EMPTY_PARAGRAPH_RE = re.compile(
@@ -18,15 +18,18 @@ EMPTY_PARAGRAPH_RE = re.compile(
 
 
 class _EmptyParagraphFinder(HTMLParser):
-    """Locate removable paragraphs without reserializing surrounding HTML."""
+    """Locate removable spacers without reserializing surrounding HTML."""
 
-    _PRESERVE = {"code", "figcaption", "pre", "script", "style", "template", "textarea"}
+    _PRESERVE = {"code", "figcaption", "math", "pre", "script", "style", "svg", "template", "textarea"}
+    _FORMATTING = {"b", "em", "i", "span", "strong", "u"}
 
-    def __init__(self, html: str) -> None:
+    def __init__(self, html: str, *, allow_formatting: bool) -> None:
         super().__init__(convert_charrefs=False)
         self.html = html
+        self.allow_formatting = allow_formatting
         self.line_starts = [0, *(match.end() for match in re.finditer("\n", html))]
         self.protected: list[str] = []
+        self.formatting: list[str] = []
         self.paragraph_start: int | None = None
         self.ranges: list[tuple[int, int]] = []
 
@@ -35,15 +38,21 @@ class _EmptyParagraphFinder(HTMLParser):
         return self.line_starts[line - 1] + column
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-        if tag in self._PRESERVE:
-            self.protected.append(tag)
-        elif tag == "p":
-            # An attributed paragraph may itself be a deep-link destination.
+        if tag == "p":
             self.paragraph_start = None if attrs or self.protected else self._offset()
+            self.formatting.clear()
+        elif tag == "br" and not attrs:
+            return
+        elif self.paragraph_start is not None and not attrs and self.allow_formatting and tag in self._FORMATTING:
+            self.formatting.append(tag)
+        else:
+            self.paragraph_start = None
+            if tag in self._PRESERVE:
+                self.protected.append(tag)
 
     def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-        # A self-closing start tag does not open a paragraph or protected scope.
-        pass
+        if tag != "br" or attrs:
+            self.paragraph_start = None
 
     def handle_endtag(self, tag: str) -> None:
         if self.protected and self.protected[-1] == tag:
@@ -51,27 +60,73 @@ class _EmptyParagraphFinder(HTMLParser):
         elif tag == "p":
             start = self.paragraph_start
             self.paragraph_start = None
-            if start is not None and not self.protected:
+            if start is not None and not self.protected and not self.formatting:
                 end = self.html.find(">", self._offset()) + 1
-                if EMPTY_PARAGRAPH_RE.fullmatch(self.html, start, end):
+                if end > self._offset() and (
+                    self.allow_formatting or EMPTY_PARAGRAPH_RE.fullmatch(self.html, start, end)
+                ):
                     self.ranges.append((start, end))
+        elif self.formatting and self.formatting[-1] == tag:
+            self.formatting.pop()
+        else:
+            self.paragraph_start = None
+
+    def handle_data(self, data: str) -> None:
+        if data.strip():
+            self.paragraph_start = None
+
+    def handle_entityref(self, name: str) -> None:
+        self.handle_data(unescape(f"&{name};"))
+
+    def handle_charref(self, name: str) -> None:
+        self.handle_data(unescape(f"&#{name};"))
+
+    def handle_comment(self, data: str) -> None:
+        self.paragraph_start = None
+        # Gutenberg blocks are round-tripped by WordPress; retain their HTML
+        # rather than removing a paragraph and leaving unmatched block markup.
+        if match := re.match(r"\s*(/?)wp:([\w/-]+)", data, re.I):
+            marker = f"wp:{match[2]}"
+            if match[1]:
+                if self.protected and self.protected[-1] == marker:
+                    self.protected.pop()
+            elif not data.rstrip().endswith("/"):
+                self.protected.append(marker)
+
+    def handle_decl(self, decl: str) -> None:
+        self.paragraph_start = None
+
+    def unknown_decl(self, data: str) -> None:
+        self.paragraph_start = None
+
+    def handle_pi(self, data: str) -> None:
+        self.paragraph_start = None
 
 
-def remove_empty_paragraphs(html: str) -> str:
-    """Drop only bare empty paragraphs, retaining markup and text byte-for-byte otherwise."""
-    if not EMPTY_PARAGRAPH_RE.search(html):
-        return html
-    finder = _EmptyParagraphFinder(html)
+def _empty_paragraph_ranges(html: str, *, allow_formatting: bool) -> list[tuple[int, int]]:
+    if not re.search(r"<p\b", html, re.I):
+        return []
+    finder = _EmptyParagraphFinder(html, allow_formatting=allow_formatting)
     try:
         finder.feed(html)
         finder.close()
     except AssertionError:
-        # HTMLParser can reject malformed declarations. Let the unchanged
-        # checklist assess the original HTML rather than guessing at offsets.
-        return html
+        return []
+    return finder.ranges
+
+
+def has_empty_paragraphs(html: str) -> bool:
+    """Use the parser for context; do not tighten the gate on saved drafts."""
+    if not EMPTY_PARAGRAPH_RE.search(html):
+        return False
+    return bool(_empty_paragraph_ranges(html, allow_formatting=False))
+
+
+def remove_empty_paragraphs(html: str) -> str:
+    """Remove inert bare spacers, preserving every other byte."""
     parts: list[str] = []
     cursor = 0
-    for start, end in finder.ranges:
+    for start, end in _empty_paragraph_ranges(html, allow_formatting=True):
         parts.append(html[cursor:start])
         cursor = end
     parts.append(html[cursor:])
@@ -86,6 +141,10 @@ class _Node:
     tag: str | None
     attrs: list[tuple[str, str | None]] = field(default_factory=list)
     children: list[Union["_Node", Text]] = field(default_factory=list)
+
+
+class HtmlCleanupError(ValueError):
+    """An imported body could not be safely parsed or rendered."""
 
 
 class _TreeParser(HTMLParser):
@@ -200,14 +259,9 @@ def _sanitize_wp_caption_block(block: str) -> str:
     )
     if parsed_img is None:
         return ""
-    safe_attrs = _safe_attrs(parsed_img.attrs)
-    src = next((value for name, value in safe_attrs if name == "src"), None)
-    if not src:
-        return ""
-    scheme = urlparse(src.strip()).scheme.lower()
-    if (scheme and scheme not in {"http", "https"}) or src.strip().startswith(("//", "\\")):
-        return ""
     safe_img = _serialize_img(parsed_img)
+    if not safe_img:
+        return ""
     head = block[: img.start()]
     tail = block[img.end():]
     caption = re.sub(r"<[^>]+>", " ", tail)
@@ -244,9 +298,12 @@ def clean_html(html: str, *, post_title: str = "") -> str:
     normalized_headings = normalize_h1_headings(html, post_title=post_title)
     extracted, captions = _extract_wp_captions(normalized_headings)
     parser = _TreeParser()
-    parser.feed(extracted)
-    parser.close()
-    cleaned = "".join(_serialize(child) for child in parser.root.children).strip()
+    try:
+        parser.feed(extracted)
+        parser.close()
+        cleaned = "".join(_serialize(child) for child in parser.root.children).strip()
+    except (AssertionError, RecursionError) as exc:
+        raise HtmlCleanupError("HTML de origem não pôde ser limpo com segurança") from exc
     if not captions:
         return cleaned
     for key, block in captions:
@@ -288,8 +345,8 @@ def _serialize(value: _Node | str, keep_figure_image: bool = False) -> str:
 def _serialize_img(node: _Node) -> str:
     attrs = _safe_attrs(node.attrs)
     src = next((value for name, value in attrs if name == "src"), None)
-    parsed = urlparse(str(src or "").strip())
-    if parsed.scheme.lower() not in {"http", "https"} or not parsed.netloc:
+    parsed = _parse_url(src or "")
+    if parsed is None or parsed.scheme not in {"http", "https"} or not parsed.netloc:
         return ""
     attrs_text = "".join(
         f' {name}="{escape(attr_value, quote=True)}"'
@@ -308,6 +365,14 @@ def _node_text(node: _Node) -> str:
     return "".join(child if isinstance(child, str) else _node_text(child) for child in node.children)
 
 
+def _parse_url(value: str) -> ParseResult | None:
+    try:
+        return urlparse(value.strip())
+    except ValueError:
+        # A malformed imported URL is not a failure of the rest of the article.
+        return None
+
+
 def _safe_attrs(attrs: list[tuple[str, str | None]]) -> list[tuple[str, str | None]]:
     result = []
     for name, value in attrs:
@@ -315,8 +380,8 @@ def _safe_attrs(attrs: list[tuple[str, str | None]]) -> list[tuple[str, str | No
         if name not in _ALLOWED_ATTRS or name.startswith("on"):
             continue
         if name == "href" and value is not None:
-            parsed = urlparse(value.strip())
-            if parsed.scheme and parsed.scheme not in {"http", "https", "mailto"}:
+            parsed = _parse_url(value)
+            if parsed is None or (parsed.scheme and parsed.scheme not in {"http", "https", "mailto"}):
                 continue
         result.append((name, value))
     return result

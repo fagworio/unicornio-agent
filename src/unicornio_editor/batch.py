@@ -20,11 +20,12 @@ from . import session_budget
 from .checklist import _canonical_image_url, v1_image_quota
 from .content_quality import normalize_editorial_dashes
 from .eligibility import resolve_post_eligibility
+from .editorial_schema import EditorialValidationError
 from .retry_policy import (
     V1DeferralCorruptError, V1DeferralStorageError, record_v1_prepare_turn,
     record_v1_prepared, v1_deferral, v1_lane,
 )
-from .html_cleaner import remove_empty_paragraphs
+from .html_cleaner import HtmlCleanupError, remove_empty_paragraphs
 from .language import detect_language, localization_required
 from .media.relevance import extract_entities
 from .media.inserter import (
@@ -95,6 +96,12 @@ class BatchAlreadyInitializedError(BatchError):
         super().__init__(f"batch_id já reservado: {batch_id}")
 
 
+def _defaults_error(exc: EditorialValidationError | HtmlCleanupError) -> dict[str, str]:
+    if isinstance(exc, HtmlCleanupError):
+        return {"error_code": "html_cleanup_failed", "reason": str(exc)}
+    return {"error_code": "editorial_defaults_invalid", "reason": "não foi possível derivar os campos editoriais"}
+
+
 def resolve_batch_editorial_defaults(
     client: Any, batch: dict[str, Any], *, root: Path | None = None, config: Any = None,
 ) -> dict[str, Any]:
@@ -110,7 +117,16 @@ def resolve_batch_editorial_defaults(
         item = dict(raw_item)
         if str(item.get("status") or "ok") == "ok":
             post_id = int(item["post_id"])
-            post = client.get_post(post_id)
+            try:
+                post = client.get_post(post_id)
+            except WordPressError as exc:
+                if wordpress_read_stops_batch(client, exc):
+                    raise
+                item["defaults_error"] = {
+                    "error_code": "post_unavailable", "reason": "post indisponível na leitura editorial",
+                }
+                items.append(item)
+                continue
             item["source_post_title"] = _post_title(post)
             item["source_post_categories"] = post.get("categories") or ()
             if (
@@ -145,7 +161,16 @@ def resolve_batch_editorial_defaults(
                     }
                     items.append(item)
                     continue
-            item["editorial"] = editorial = resolve_editorial_defaults(editorial, post)
+                except (EditorialValidationError, HtmlCleanupError) as exc:
+                    item["defaults_error"] = _defaults_error(exc)
+                    items.append(item)
+                    continue
+            try:
+                item["editorial"] = editorial = resolve_editorial_defaults(editorial, post)
+            except (EditorialValidationError, HtmlCleanupError) as exc:
+                item["defaults_error"] = _defaults_error(exc)
+                items.append(item)
+                continue
             game_names = split_game_names(editorial.get("game_name"))
             if (isinstance(relevance, dict) and relevance.get("decision") == "process"
                     and post.get("id") == post_id and post.get("status") == "pending"
@@ -940,7 +965,7 @@ def merge_media_manifest_into_editorial(
     for raw_item in batch.get("items") or []:
         item = dict(raw_item)
         item.pop("post_validation_media_query", None)
-        if item.get("media_assembly_error"):
+        if item.get("defaults_error") or item.get("media_assembly_error"):
             merged_items.append(item)
             continue
         editorial = dict(item.get("editorial") or {})

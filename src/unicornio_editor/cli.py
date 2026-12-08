@@ -1671,6 +1671,12 @@ def _apply_editorial_batch(
                         "idempotent": True,
                     })
                     continue
+            if defaults_error := item.get("defaults_error"):
+                outcomes.append({
+                    "post_id": post_id, "status": "preflight_error",
+                    "wordpress_changed": False, **defaults_error,
+                })
+                continue
             media_assembly_error = item.get("media_assembly_error")
             if media_assembly_error:
                 # Only the bounded local deferral may take the established lock.
