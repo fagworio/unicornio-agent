@@ -250,7 +250,7 @@ def test_supervised_apply_kill_preserves_post_evidence_and_ignores_later_cards(c
     batch_dir.mkdir(parents=True)
     payload = batch_dir / "editorial.output.json"
     envelope = {"batch_id": "b-kill", "results": [
-        {"post_id": 1}, {"post_id": 2},
+        {"post_id": 1, "editorial": {}}, {"post_id": 2, "editorial": {}},
     ]}
     payload.write_text(json.dumps(envelope))
     original_popen = subprocess.Popen
@@ -259,7 +259,7 @@ def test_supervised_apply_kill_preserves_post_evidence_and_ignores_later_cards(c
         if command[1:3] != ["-m", "unicornio_editor.cli"]:
             return original_popen(command, **kwargs)
         return original_popen([sys.executable, "-c", """
-import json, sys, time
+import json, os, sys, time
 from pathlib import Path
 root = Path(sys.argv[1])
 batch = root / "work" / "batches" / "b-kill"
@@ -271,7 +271,11 @@ for post_id in (1, 2):
     (batch / f"apply-{post_id}-attempt.json").write_text(json.dumps(
         {"post_id": post_id, "batch_id": "b-kill",
          "status": "returned" if post_id == 1 else "in_progress",
-         "effects_unknown": post_id == 2}))
+         "effects_unknown": post_id == 2,
+         "cycle_invocation_id": os.environ["UNICORNIO_V1_APPLY_INVOCATION"]}))
+(batch / "apply-2-stale.json").write_text(json.dumps(
+    {"post_id": 2, "batch_id": "b-kill", "status": "in_progress",
+     "effects_unknown": True, "cycle_invocation_id": "a" * 32}))
 time.sleep(30)
 """, str(root)], **kwargs)
 
@@ -279,6 +283,7 @@ time.sleep(30)
     assert cli.main(["apply-batch", str(payload), "--root", str(root), "--deadline-seconds", "1"]) == 124
     output = json.loads(capsys.readouterr().out)
     assert output["receipt_recorded"] is True
+    assert output["interrupted_post_ids"] == [2]
     event("cards", {"cards": [{"id": 3}]})
     receipt.finish_v1_cycle(root, "deadline_reached")
     saved = read()
@@ -296,8 +301,11 @@ time.sleep(30)
 
     # The second attempt was killed between writing apply.latest and returning.
     # Neither that same-batch file nor a stale prior batch authorizes replay.
-    expected = {"post_id": 1, "batch_id": "b-kill", "status": "returned", "effects_unknown": False}
+    expected = {"post_id": 1, "batch_id": "b-kill", "status": "returned", "effects_unknown": False,
+                "cycle_invocation_id": output["invocation_id"]}
     assert json.loads((batch_dir / "apply-1-attempt.json").read_text()) == expected
+    assert json.loads((batch_dir / "apply-2-attempt.json").read_text())["deadline_interrupted"] is True
+    assert "deadline_interrupted" not in json.loads((batch_dir / "apply-2-stale.json").read_text())
     for batch_id in ("b-kill", "b-stale"):
         (root / "backups/2/apply.latest.json").write_text(
             json.dumps({"post_id": 2, "batch_id": batch_id, "status": "ready"})

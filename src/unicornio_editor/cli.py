@@ -25,6 +25,7 @@ from .ai_provider import hermes_command_available
 from .batch import (
     duplicate_coverage_id,
     BatchAlreadyInitializedError,
+    BatchError,
     batch_directory,
     load_editorial_batch,
     load_media_resolve_batch,
@@ -1437,13 +1438,13 @@ def _apply_editorial_batch(
             for attempt in batch_directory(root, batch_id).glob(f"apply-{post_id}-*.json"):
                 try:
                     saved = json.loads(attempt.read_text(encoding="utf-8"))
-                    resolved_attempt = (
+                    interrupted_attempt = (
                         saved.get("post_id") == post_id and saved.get("batch_id") == batch_id
-                        and saved.get("status") == "returned" and saved.get("effects_unknown") is not True
+                        and saved.get("status") == "in_progress" and saved.get("deadline_interrupted") is True
                     )
                 except (OSError, ValueError, AttributeError):
-                    resolved_attempt = False
-                if not resolved_attempt:
+                    continue  # Not positive evidence of a supervisor-observed deadline.
+                if interrupted_attempt:
                     unresolved.append(post_id)
                     break
         if unresolved:
@@ -4357,9 +4358,35 @@ def _enriquecer_candidatos(
 _APPLY_INVOCATION_ENV = "UNICORNIO_V1_APPLY_INVOCATION"
 
 
+def _mark_apply_attempts_interrupted(root: Path, batch_file: Path, invocation: str) -> list[int]:
+    """Flag only open attempts created by the child we just stopped."""
+    try:
+        batch = load_editorial_batch(batch_file)
+    except BatchError:
+        return []
+    batch_id = batch["batch_id"]
+    marked = []
+    for item in batch["items"]:
+        post_id = item["post_id"]
+        for attempt in batch_directory(root, batch_id).glob(f"apply-{post_id}-*.json"):
+            try:
+                saved = json.loads(attempt.read_text(encoding="utf-8"))
+                matches = (
+                    saved.get("status") == "in_progress" and saved.get("post_id") == post_id
+                    and saved.get("batch_id") == batch_id and saved.get("cycle_invocation_id") == invocation
+                )
+            except (OSError, ValueError, AttributeError):
+                continue
+            if matches and _write_audit(attempt, {**saved, "deadline_interrupted": True}):
+                marked.append(post_id)
+    return sorted(set(marked))
+
+
 def _supervise_apply_batch(args: argparse.Namespace) -> int:
     """Own the deadline outside the writer so a killed writer cannot lose it."""
-    invocation = start_v1_cycle_stage(args.root, "apply-batch", input_path=args.batch_file)
+    from uuid import uuid4
+
+    invocation = start_v1_cycle_stage(args.root, "apply-batch", input_path=args.batch_file) or uuid4().hex
     command = [sys.executable, "-m", "unicornio_editor.cli", "apply-batch",
                str(args.batch_file), "--root", str(args.root)]
     if args.media_manifest is not None:
@@ -4368,7 +4395,7 @@ def _supervise_apply_batch(args: argparse.Namespace) -> int:
         command.append("--compact")
     if args.dry_run:
         command.append("--dry-run")
-    env = {**os.environ, _APPLY_INVOCATION_ENV: invocation or "-"}
+    env = {**os.environ, _APPLY_INVOCATION_ENV: invocation}
     with subprocess.Popen(command, env=env, start_new_session=True) as child:
         try:
             result = child.wait(timeout=args.deadline_seconds)
@@ -4381,10 +4408,11 @@ def _supervise_apply_batch(args: argparse.Namespace) -> int:
             if isinstance(exc, KeyboardInterrupt):
                 raise
             recorded = interrupt_v1_apply(args.root, invocation, args.deadline_seconds)
+            interrupted_post_ids = _mark_apply_attempts_interrupted(args.root, args.batch_file, invocation)
             print(json.dumps({
                 "status": "apply_deadline_reached", "exit_code": 124,
                 "invocation_id": invocation, "receipt_recorded": recorded,
-                "effects": "require_reconciliation",
+                "effects": "require_reconciliation", "interrupted_post_ids": interrupted_post_ids,
             }), flush=True)
             return 124
     return result if result >= 0 else 128 - result

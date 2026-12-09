@@ -497,4 +497,5 @@ sem presumir que todos os IDs foram tocados. Eventos `v1_apply_phase_started` e
 como `deadline_reached`; não faça replay do lote após um apply interrompido.
 Use tentativa, manifesto, snapshot, progresso de mídia e readback autenticado
 para conferir os efeitos; não apague anexos nem confirme READY por ausência
-de resposta. O CLI recusa reexecutar lotes com tentativas ainda inconclusivas.
+de resposta. O CLI recusa reexecutar lotes com tentativas marcadas como interrompidas pelo
+supervisor; isso não muda a reconciliação de erros que retornaram normalmente.
