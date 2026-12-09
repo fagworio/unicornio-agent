@@ -33,6 +33,18 @@ Engajamento significa reduzir atrito de leitura e aumentar utilidade, nao fabric
 6. trailer quando e parte real da noticia;
 7. CTA somente no template padrao do site.
 
+## Repetição de pauta antes da mídia (V1)
+
+Para posts novos, compare o acontecimento com a cobertura publicada sugerida
+pelo WordPress. O mesmo jogo, palavras parecidas ou outra fonte não provam
+repetição. Só peça revisão se o resumo anterior e a fonte atual sustentarem
+o mesmo acontecimento e não houver um desdobramento material verificável.
+Se a busca falhar, não houver evidência suficiente ou houver fato novo, siga o
+fluxo normal. Uma repetição identificada registra `duplicate_coverage_review`
+com o ID publicado, adia só a pauta correspondente e não altera o WordPress
+nem consome mídia. Não revise automaticamente posts publicados, READY ou
+retomadas de mídia. A comparação é limitada e não substitui revisão editorial.
+
 ## Imagens: decisão editorial e controles técnicos
 
 A política de mídia é selecionada por `MEDIA_SOURCE_POLICY` (`credit_only` no

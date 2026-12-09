@@ -130,6 +130,17 @@ class WordPressClient:
             if isinstance(post, dict) and post.get("status") == status
         ]
 
+    def search_published_coverage(self, query: str) -> list[dict[str, Any]]:
+        """Bounded, read-only shortlist for V1 pre-media editorial comparison."""
+        data = self._request("GET", "/posts", {
+            "context": "view", "status": "publish", "search": query,
+            "search_columns[0]": "post_title", "per_page": 4,
+            "orderby": "relevance", "_fields": "id,status,title,excerpt,date_gmt,link",
+        }, timeout=2.0)
+        if not isinstance(data, list):
+            raise WordPressError("WordPress returned an invalid coverage collection")
+        return [row for row in data[:4] if isinstance(row, dict) and row.get("status") == "publish"]
+
     def list_pending_card_candidates(
         self,
         *,

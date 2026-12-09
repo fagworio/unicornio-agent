@@ -21,6 +21,7 @@ from zoneinfo import ZoneInfo
 from .backup import SnapshotStore
 from .ai_provider import hermes_command_available
 from .batch import (
+    duplicate_coverage_id,
     BatchAlreadyInitializedError,
     batch_directory,
     load_editorial_batch,
@@ -1603,14 +1604,25 @@ def _apply_editorial_batch(
                                     ):
                                         retry_lock.assert_owned()
                                         operational = item.get("failure_class") in {"timeout", "transport_error", "api_http_error"}
+                                        reason_code = "editorial_provider_retry" if operational else "editorial_needs_retry"
+                                        if (
+                                            item.get("failure_class") == "duplicate_coverage_review"
+                                            and eligibility.state == "new" and eligibility.attempts == 0
+                                        ):
+                                            published_id = duplicate_coverage_id(outcome["reason"], source, post_id)
+                                            if published_id is not None:
+                                                reason_code = "duplicate_coverage_review"
+                                                outcome["related_published_id"] = published_id
                                         row = v1_deferral(root, current, digest=lambda _post: signature) or record_v1_deferral(
                                             root, current, batch_id=batch_id, signature=signature,
-                                            reason_code="editorial_provider_retry" if operational else "editorial_needs_retry",
+                                            reason_code=reason_code,
                                             delay_minutes=(120 if operational else config.rework_cooldown_minutes),
                                         )
                                         outcome.update(
                                             not_before=row["not_before"], error_code=row["reason_code"],
-                                            action="aguarde o adiamento antes de selecionar novamente",
+                                            action=("revise a pauta comparando com o post publicado"
+                                                    if row["reason_code"] == "duplicate_coverage_review"
+                                                    else "aguarde o adiamento antes de selecionar novamente"),
                                         )
                                     else:
                                         outcome.update(stale=True, action="prepare o post na revisão atual")

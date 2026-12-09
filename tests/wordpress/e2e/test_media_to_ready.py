@@ -3130,3 +3130,61 @@ def test_v1_fresh_media_recovers_after_visual_rejection(wordpress_e2e_case, monk
         assert replay["status"] == "noop" and len(uploads) == 2 and len(calls) == 1
         case.observations.append({"scenario": "v1_fresh_media_recovery", "post_id": post_id,
                                   "ready_readback": True, "uploads": uploads, "replay": replay["status"]})
+
+
+def test_v1_published_coverage_defers_only_same_event(wordpress_e2e_case, monkeypatch):
+    from unicornio_editor.editorial_provider import _normalize_output
+
+    case = wordpress_e2e_case
+    duplicate = case.post_id("v1_published_coverage_repeat")
+    sibling = case.post_id("v1_published_coverage_new")
+    published = case.post_id("v1_published_coverage_existing")
+    case.client.update_post(published, {
+        "title": "Zelda: Ocarina of Time roda no PC no dia do lançamento",
+        "excerpt": "No dia do lançamento, o emulador Lichii executou o remake no PC.",
+    })
+    ready = _automatic_pipeline_editorial()
+    for pid, title, source in (
+        (duplicate, "Zelda: Ocarina of Time roda em emulador no PC", "https://second.example/first-day"),
+        (sibling, "Zelda: Ocarina of Time recebe nova expansão", "https://source.example/expansion"),
+    ):
+        case.client.update_post(pid, {
+            "title": title, "content": ready["cleaned_html"],
+            "meta": {"original_link": source, "_hermes_state": "new"},
+        })
+    before = case.client.get_post(duplicate)
+    config = case.client.config
+    batch_id = "published-coverage-real-rest"
+    monkeypatch.setenv("HERMES_SESSION_ID", batch_id)
+    prepared = prepare_batch(case.client, config, case.root, [duplicate, sibling], batch_id=batch_id)
+    assert prepared["prepared"] == 2, prepared
+    context = json.loads(Path(prepared["editorial_input"]).read_text())
+    sources = {row["post_id"]: row for row in context["posts"]}
+    for row in sources.values():
+        assert [item["post_id"] for item in row["published_coverage"]] == [published]
+    _persist_audited_trailer_absence(case.root, ready)
+    generated = _normalize_output({
+        "batch_id": batch_id, "results": [
+            {"post_id": duplicate, "status": "needs_retry", "retry_kind": "facts",
+             "reason": f"same_event:{published}"},
+            {"post_id": sibling, "status": "ok", "editorial": ready},
+        ],
+    }, batch_id=batch_id, post_ids={duplicate, sibling}, min_confidence=0.8, source_facts=sources)
+    media = build_media_resolve_batch_input(generated, case.root)
+    assert [row["post_id"] for row in load_media_resolve_batch(media["path"])["posts"]] == [sibling]
+    output = Path(prepared["editorial_input"]).with_name("editorial.output.json")
+    output.write_text(json.dumps(generated))
+    batch = load_editorial_batch(output)
+    batch["items"] = [item for item in batch["items"] if item["post_id"] == duplicate]
+    applied = _apply_editorial_batch(case.client, config, case.root, batch)
+    deferred = applied["posts"][0]
+    assert deferred["error_code"] == "duplicate_coverage_review", deferred
+    assert deferred["related_published_id"] == published and deferred["wordpress_changed"] is False
+    assert applied["session"]["posts_touched"] == []
+    after = case.client.get_post(duplicate)
+    assert _snapshot(after) == _snapshot(before) and after["meta"] == before["meta"]
+    case.observations.append({
+        "scenario": "v1_published_coverage", "deferred_post_id": duplicate,
+        "related_published_id": published, "media_post_ids": [sibling],
+        "deferred_wp_unchanged": True,
+    })

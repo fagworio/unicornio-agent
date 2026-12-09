@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import datetime
 import hashlib
+import html
 import json
 import re
 import uuid
@@ -79,7 +80,7 @@ V1_LAYOUT_BLOCK_CODES = frozenset({"insufficient_paragraph_slots", "insufficient
 _BATCH_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,95}$")
 _EDITORIAL_FAILURE_CLASSES = frozenset({
     "api_http_error", "rate_limited", "timeout", "transport_error", "invalid_response",
-    "editorial_schema_invalid", "editorial_content_retry",
+    "editorial_schema_invalid", "editorial_content_retry", "duplicate_coverage_review",
     "request_input_invalid", "configuration_error",
 })
 
@@ -1804,6 +1805,80 @@ _MODEL_FACING_KEYS = (
 )
 
 
+# Stopwords only select search terms; token overlap is never a reason to defer.
+_COVERAGE_STOPWORDS = frozenset("""
+    the and for from with this that already now about gets arrives after first
+    uma para com por dos das nos nas que seu sua como sobre ganha chega novo nova
+    remake roda rodando diz após hoje jogo jogos recebe anuncia disponível
+""".split())
+
+
+def _coverage_text(value: Any, limit: int) -> str:
+    if isinstance(value, dict):
+        value = value.get("rendered")
+    if not isinstance(value, str):
+        return ""
+    return " ".join(html.unescape(re.sub(r"<[^>]+>", " ", value)).split())[:limit]
+
+
+def _published_coverage(client: Any, title: str, post_id: int) -> tuple[str, list[dict[str, Any]]]:
+    lookup = getattr(client, "search_published_coverage", None)
+    if not callable(lookup):
+        return "not_available", []
+    terms = dict.fromkeys(
+        token.casefold() for token in re.findall(r"[^\W\d_]{3,}", _coverage_text(title, 180))
+        if token.casefold() not in _COVERAGE_STOPWORDS
+    )
+    query = " ".join(list(terms)[:3])[:120]
+    if not query:
+        return "no_query", []
+    try:
+        posts = lookup(query)
+    except (WordPressError, TimeoutError, OSError):
+        # Advisory reads never veto an eligible post or its batch siblings.
+        return "unavailable", []
+    if not isinstance(posts, list):
+        return "unavailable", []
+    candidates: list[dict[str, Any]] = []
+    seen = {post_id}
+    for row in posts[:4]:
+        if not isinstance(row, dict):
+            continue
+        candidate_id = row.get("id")
+        if type(candidate_id) is not int or candidate_id <= 0 or candidate_id in seen:
+            continue
+        if row.get("status") != "publish":
+            continue
+        title_text = _coverage_text(row.get("title"), 180)
+        summary = _coverage_text(row.get("excerpt"), 480)
+        if not title_text or not summary:
+            continue
+        link, date = row.get("link"), row.get("date_gmt")
+        candidates.append({
+            "post_id": candidate_id, "title": title_text, "summary": summary,
+            "link": link[:300] if isinstance(link, str) else "",
+            "published_at": date[:32] if isinstance(date, str) else "",
+        })
+        seen.add(candidate_id)
+    return "checked", candidates
+
+
+def duplicate_coverage_id(reason: str, context: dict[str, Any], post_id: int) -> int | None:
+    """Resolve a claimed repeat only against the prepared comparison evidence."""
+    match = re.fullmatch(r"same_event:([1-9][0-9]{0,11})", reason)
+    if not match or any(context.get(key) for key in ("media_only_resume", "partial_resume", "v1_media_progress")):
+        return None
+    duplicate_id = int(match[1])
+    rows = context.get("published_coverage")
+    if duplicate_id != post_id and isinstance(rows, list) and any(
+        isinstance(row, dict) and type(row.get("post_id")) is int and row["post_id"] == duplicate_id
+        and row.get("title") and row.get("summary")
+        for row in rows
+    ):
+        return duplicate_id
+    return None
+
+
 def _model_facing_context(envelope: dict[str, Any]) -> dict[str, Any]:
     """Project the audit envelope into the subset sent to the editorial model.
 
@@ -1825,6 +1900,8 @@ def _model_facing_context(envelope: dict[str, Any]) -> dict[str, Any]:
         progress_draft = (envelope.get("v1_media_progress") or {}).get("resume_draft")
         if progress_draft is not None:
             context["media_only_resume"] = {"game_name": progress_draft.get("game_name") or None}
+    if "media_only_resume" not in context and envelope.get("published_coverage"):
+        context["published_coverage"] = envelope["published_coverage"]
     requirements = envelope.get("requirements") or {}
     media_stage = requirements.get("media_stage") or {}
     context["requirements"] = {
@@ -1982,6 +2059,14 @@ def prepare_batch(
                         lock_handle.assert_owned()
                         record_v1_prepare_turn(root, lane, post_id, batch_id, advisory=True)
                     raise
+                if (
+                    lane == "new" and eligibility.attempts == 0
+                    and not envelope.get("partial_resume") and not envelope.get("v1_media_progress")
+                ):
+                    lookup_status, coverage = _published_coverage(client, envelope["title"], post_id)
+                    envelope["coverage_lookup"] = lookup_status
+                    if coverage:
+                        envelope["published_coverage"] = coverage
                 context_file = directory / f"post-{post_id}.json"
                 _write_json(context_file, {
                     **envelope, "queue_source_signature": _post_write_guard_signature(post),
@@ -2004,6 +2089,10 @@ def prepare_batch(
                             "verified_media_resume" if "media_only_resume" in context else "standard"
                         ),
                         "title": envelope["title"],
+                        **({"coverage_lookup": envelope["coverage_lookup"],
+                            "coverage_candidate_ids": [
+                                row["post_id"] for row in envelope.get("published_coverage", ())
+                            ]} if "coverage_lookup" in envelope else {}),
                         "word_count": envelope["word_count"],
                         "required_inline_images": envelope["requirements"]["media_stage"][
                             "required_inline_images"
