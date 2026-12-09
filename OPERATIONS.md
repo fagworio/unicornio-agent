@@ -470,3 +470,18 @@ mídia já presente, retomadas, menções incidentais e casos ambíguos não sã
 reescritos. A atribuição aos slots, os limites e o checklist continuam os
 mesmos. O hash do output reparado é registrado antes da busca e o apply verifica
 que a fonte do WordPress ainda corresponde ao preparo.
+
+### Diagnóstico do recibo Editorial V1
+
+O motivo terminal descreve a sessão; não substitui a disposição de cada post.
+Nos resultados por ID, `reason_category` agrupa os códigos conhecidos sem
+substituir `reason_code`. Um código sem evidência no recibo deve ser buscado
+no manifesto do mesmo lote, não interpretado como falha de mídia.
+
+Em `global_failure`, `terminal.diagnostic` aponta para o último comando
+somente quando ele próprio reportou falha global. Nesse caso, preserva
+a etapa, a invocação e os campos técnicos permitidos, sem copiar mensagens
+de erro, HTML ou URLs. `evidence=not_recorded` significa que o orquestrador
+declarou a falha, mas o recibo não comprova a causa. Consulte a mesma
+sessão do cron; não aumente o orçamento ou reexecute trabalhos já aplicados
+com base apenas no motivo terminal.

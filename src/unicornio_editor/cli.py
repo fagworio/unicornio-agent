@@ -4338,13 +4338,19 @@ def main(argv: Sequence[str] | None = None) -> int:
         cycle_root, args.command, input_post_ids=cycle_ids, input_path=cycle_input,
     )
 
-    def cycle_result(result: dict | None = None, *, error_kind: str | None = None) -> None:
+    def cycle_result(
+        result: dict | None = None, *, error_kind: str | None = None,
+        failure_category: str | None = None, failure_code: str | None = None,
+        http_status: int | None = None,
+    ) -> None:
         nonlocal cycle_attempt
         if cycle_attempt is None:
             return
         output = (result or {}).get("output") if args.command == "editorial-generate-batch" else None
         record_v1_cycle_stage(
             cycle_root, args.command, cycle_attempt, result or {}, error_kind=error_kind,
+            failure_category=failure_category, failure_code=failure_code, http_status=http_status,
+            exit_code=2 if error_kind else None,
             input_post_ids=cycle_ids, input_path=cycle_input,
             output_path=Path(output) if isinstance(output, (str, Path)) and output else None,
         )
@@ -6234,7 +6240,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 75
         return 0
     except BatchAlreadyInitializedError as exc:
-        cycle_result(error_kind="error")
+        cycle_result(error_kind="error", failure_category="batch_conflict", failure_code=exc.error_code)
         print(
             json.dumps({
                 "error": str(exc),
@@ -6248,7 +6254,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         return 2
     except SessionBudgetError as exc:
-        cycle_result(error_kind="budget")
+        cycle_result(error_kind="budget", failure_category="session_budget_ledger", failure_code=exc.error_code)
         payload = {"error": str(exc), "error_code": exc.error_code}
         wait_ms = getattr(exc, "wait_ms", None)
         if wait_ms is not None:
@@ -6256,7 +6262,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(json.dumps(payload, ensure_ascii=False), file=sys.stderr)
         return 2
     except CardsSelectionTimeout as exc:
-        cycle_result(error_kind="timeout")
+        cycle_result(error_kind="timeout", failure_category="selection_timeout", failure_code=exc.error_code)
         print(
             json.dumps(
                 {
@@ -6272,7 +6278,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         return 2
     except WordPressError as exc:
-        cycle_result(error_kind="provider" if exc.status_code == 429 else "global")
+        cycle_result(
+            error_kind="provider" if exc.status_code == 429 else "global",
+            failure_category="wordpress", failure_code=exc.error_code, http_status=exc.status_code,
+        )
         print(
             json.dumps(
                 {
@@ -6287,7 +6296,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         return 2
     except WorkflowError as exc:
-        cycle_result(error_kind="error" if is_post_lock_blocked(exc) else "global")
+        lock_blocked = is_post_lock_blocked(exc)
+        cycle_result(
+            error_kind="error" if lock_blocked else "global",
+            failure_category="post_lock" if lock_blocked else "workflow",
+            failure_code="post_lock_blocked" if lock_blocked else (
+                exc.error_code if isinstance(exc, V1PartialResumeError) else None
+            ),
+        )
         payload = {"error": str(exc)}
         if is_post_lock_blocked(exc):
             payload["error_code"] = "post_lock_blocked"
@@ -6296,10 +6312,19 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(json.dumps(payload, ensure_ascii=False), file=sys.stderr)
         return 2
     except (ConfigError, EditorialProviderError, OSError, ValueError) as exc:
-        if isinstance(exc, EditorialProviderError) and exc.failure_class == "timeout":
-            cycle_result(error_kind="timeout")
+        if isinstance(exc, EditorialProviderError):
+            cycle_result(
+                error_kind="timeout" if exc.failure_class == "timeout" else "provider",
+                failure_category="editorial_provider", failure_code=exc.failure_class,
+                http_status=exc.http_status,
+            )
         else:
-            cycle_result(error_kind="provider" if isinstance(exc, EditorialProviderError) else "global")
+            cycle_result(
+                error_kind="global",
+                failure_category="configuration" if isinstance(exc, ConfigError) else (
+                    "filesystem" if isinstance(exc, OSError) else "invalid_data"
+                ),
+            )
         # Erros operacionais devem chegar em JSON curto, sem traceback Python no
         # contexto do agente; o operador precisa do motivo, nao da stack inteira.
         payload = {"error": str(exc)}

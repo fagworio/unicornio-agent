@@ -165,3 +165,74 @@ def test_git_stamp_requires_actual_clean_tracked_source(tmp_path, monkeypatch):
     cli.write_text("# modified fixture CLI\n")
     assert receipt._checked_out_revision(tmp_path) is None
     assert receipt._checked_out_revision(tmp_path.parent) is None
+
+
+def test_global_failure_keeps_bounded_command_evidence(cycle):
+    root, event, read = cycle
+    event("cards", {"cards": [{"id": 1}, {"id": 2}]})
+    token = receipt.start_v1_cycle_stage(root, "prepare-batch", input_post_ids=[1])
+    receipt.record_v1_cycle_stage(
+        root, "prepare-batch", token, {"error": "private-request", "batch_id": "batch-a"},
+        error_kind="global", failure_category="wordpress", failure_code="wordpress_error",
+        http_status=503, exit_code=2,
+    )
+    assert receipt.finish_v1_cycle(root, "global_failure")["terminal_reason"] == "global_failure"
+    report = read()
+    assert report["terminal"]["diagnostic"] == {
+        "evidence": "last_command_failure", "command": "prepare-batch", "stage": "preparation",
+        "invocation_id": token, "category": "wordpress", "code": "wordpress_error",
+        "http_status": 503, "exit_code": 2,
+    }
+    assert report["remaining_post_ids"] == [1, 2]
+    assert "private-request" not in json.dumps(report)
+
+
+def test_reported_global_failure_does_not_blame_a_successful_command(cycle):
+    root, event, read = cycle
+    event("cards", {"cards": [{"id": 1}]})
+    report = receipt.finish_v1_cycle(root, "global_failure")
+    assert report["terminal_reason"] == "global_failure"
+    assert read()["terminal"]["diagnostic"] == {"evidence": "not_recorded"}
+
+
+def test_post_reasons_classified_without_inventing_unknown_errors(cycle):
+    _, event, read = cycle
+    event("apply-batch", {"posts": [
+        {"post_id": 1, "status": "preflight_blocked", "error_code": "list_media_items_mismatch"},
+        {"post_id": 2, "status": "blocked", "error_code": "private-untrusted-code"},
+        {"post_id": 3, "status": "ready"},
+    ]})
+    report = read()
+    assert report["stages"][-1]["post_results"] == [
+        {"post_id": 1, "status": "preflight_blocked", "reason_code": "list_media_items_mismatch",
+         "reason_category": "editorial_structure"},
+        {"post_id": 2, "status": "blocked"},
+        {"post_id": 3, "status": "ready"},
+    ]
+    assert report["ready_post_ids"] == [3]
+
+
+def test_cli_wordpress_failure_keeps_exit_path_and_sanitizes_receipt(cycle, monkeypatch, capsys):
+    from unicornio_editor import cli
+    from unicornio_editor.config import Config
+    from unicornio_editor.wordpress import WordPressError
+
+    root, _, read = cycle
+    config = Config("wordpress", "https://wp.test", "/wp-json/wp/v2", dry_run=False)
+    monkeypatch.setattr(cli, "load_config", lambda: config)
+    monkeypatch.setattr(cli, "WordPressClient", lambda *_: object())
+    monkeypatch.setattr(cli, "_carregar_env_do_projeto", lambda: None)
+
+    def fail(*args, **kwargs):
+        raise WordPressError("private-detail", status_code=503, api_code="private-api-code")
+
+    monkeypatch.setattr(cli, "build_cards", fail)
+    assert cli.main(["cards", "--root", str(root)]) == 2
+    err = json.loads(capsys.readouterr().err)
+    assert err["status_code"] == 503 and err["error_code"] == "wordpress_error"
+    assert cli.main(["editorial-cycle-finish", "--reason", "global_failure", "--root", str(root)]) == 0
+    report = read()
+    assert report["terminal"]["diagnostic"]["stage"] == "selection"
+    assert report["terminal"]["diagnostic"]["exit_code"] == 2
+    assert report["terminal"]["diagnostic"]["http_status"] == 503
+    assert "private-" not in json.dumps(report)

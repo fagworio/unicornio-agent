@@ -34,16 +34,41 @@ _DISPOSED = _APPLIED | _REFUSED | {"noop", "needs_retry"}
 _STATUSES = _DISPOSED | {
     "prepared", "ok", "preflight_error", "budget_blocked", "integrity_blocked", "dry_run", "error",
 }
-_CODES = {
-    "insufficient_paragraph_slots", "insufficient_substantive_paragraphs",
-    "multi_game_media_targets_unbound", "multi_game_media_slots_unavailable",
-    "list_media_items_mismatch", "v1_deferral_invalid", "invalid_v1_deferral",
-    "partial_resume_subject_changed", "partial_resume_editorial_changed",
-    "retained_media_input_invalid",
-    "featured_inline_repair_source_changed",
-    "ready_readback_mismatch", "post_lock_blocked", "epoch_protected_transaction",
-    "editorial_provider_retry", "editorial_needs_retry", "editorial_layout_retry",
-    "editorial_layout_deferred", "layout_retry_deferred", "layout_deferred",
+_POST_REASON_GROUPS = {
+    "editorial_structure": {
+        "insufficient_paragraph_slots", "insufficient_substantive_paragraphs",
+        "multi_game_media_targets_unbound", "multi_game_media_slots_unavailable",
+        "list_media_items_mismatch", "editorial_layout_retry",
+        "editorial_layout_deferred", "layout_retry_deferred", "layout_deferred",
+    },
+    "editorial_content": {
+        "editorial_needs_retry", "editorial_defaults_invalid", "html_cleanup_failed",
+    },
+    "media": {"retained_media_input_invalid"},
+    "protection": {
+        "v1_deferral_invalid", "invalid_v1_deferral", "partial_resume_subject_changed",
+        "partial_resume_editorial_changed", "featured_inline_repair_source_changed",
+        "post_lock_blocked", "epoch_protected_transaction", "duplicate_coverage_review",
+    },
+    "readback_integrity": {"ready_readback_mismatch"},
+    "dependency": {"editorial_provider_retry", "post_unavailable"},
+}
+_POST_REASONS = {
+    code: group for group, codes in _POST_REASON_GROUPS.items() for code in codes
+}
+_COMMAND_FAILURES = {
+    "batch_conflict", "session_budget_ledger", "selection_timeout",
+    "wordpress", "editorial_provider", "workflow", "post_lock",
+    "configuration", "filesystem", "invalid_data",
+}
+_COMMAND_CODES = {
+    "batch_already_initialized", "session_budget_error", "ledger_corrupt",
+    "ledger_lock_timeout", "ledger_lock_error", "ledger_read_error", "ledger_persistence_error",
+    "cards_selection_timeout", "wordpress_error", "wordpress_timeout",
+    "post_lock_blocked", "partial_resume_subject_changed", "partial_resume_editorial_changed",
+    "request_input_invalid", "invalid_response", "retry_state_invalid", "batch_resume_required",
+    "rate_limited", "batch_output_invalid", "batch_output_conflict", "configuration_error",
+    "api_http_error", "timeout", "network_error", "editorial_schema_invalid",
 }
 
 
@@ -117,8 +142,9 @@ def _outcomes(value) -> list[dict]:
         if row.get("dry_run") is True:
             status = "dry_run"
         item = {"post_id": pk, "status": status if isinstance(status, str) and status in _STATUSES else "unknown"}
-        if isinstance(code, str) and code in _CODES:
+        if isinstance(code, str) and code in _POST_REASONS:
             item["reason_code"] = code
+            item["reason_category"] = _POST_REASONS[code]
         if any(isinstance(row.get(k), str) and row[k] for k in ("not_before", "next_retry_at")):
             item["deferred"] = True
         result.append(item)
@@ -272,6 +298,8 @@ def record_v1_cycle_stage(
     root: Path, command: str, invocation: str | None, result=None, *,
     input_post_ids: Iterable[int] | None = None, input_path: str | Path | None = None,
     generated_post_ids: Iterable[int] = (), output_path: str | Path | None = None, error_kind: str | None = None,
+    failure_category: str | None = None, failure_code: str | None = None,
+    http_status: int | None = None, exit_code: int | None = None,
 ) -> None:
     if command not in _STAGES or not invocation or not (run_id := _run_id()):
         return
@@ -280,6 +308,17 @@ def record_v1_cycle_stage(
     patch = {"state": "failed" if error_kind else "returned", "ended_at": _now()}
     if error_kind:
         patch["error_kind"] = error_kind
+        failure = {}
+        if type(exit_code) is int and 1 <= exit_code <= 255:
+            failure["exit_code"] = exit_code
+        if isinstance(failure_category, str) and failure_category in _COMMAND_FAILURES:
+            failure["category"] = failure_category
+        if isinstance(failure_code, str) and failure_code in _COMMAND_CODES:
+            failure["code"] = failure_code
+        if type(http_status) is int and 100 <= http_status <= 599:
+            failure["http_status"] = http_status
+        if failure:
+            patch["command_failure"] = failure
     batch_id = result.get("batch_id")
     if isinstance(batch_id, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,79}", batch_id):
         patch["batch_id"] = batch_id
@@ -354,9 +393,18 @@ def finish_v1_cycle(root: Path, reason: str) -> dict:
                 or last.get("state") == "failed" or last_signal == "unclassified"
             ):
                 actual = "work_remaining"
-        receipt.update(status="closed", terminal_reason=actual, terminal={
-            "reported_reason": reason, "source": "explicit_session_end", "at": _now(),
-        })
+        terminal = {"reported_reason": reason, "source": "explicit_session_end", "at": _now()}
+        if actual == "global_failure":
+            last = receipt["stages"][-1]
+            diagnostic = {"evidence": "not_recorded"}
+            if last.get("command_stop_kind") == "global":
+                diagnostic = {
+                    "evidence": "last_command_failure", "command": last["command"],
+                    "stage": last["stage"], "invocation_id": last["invocation_id"],
+                    **last.get("command_failure", {}),
+                }
+            terminal["diagnostic"] = diagnostic
+        receipt.update(status="closed", terminal_reason=actual, terminal=terminal)
         return True
 
     receipt = _update(root, run_id, finish)
