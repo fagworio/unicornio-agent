@@ -1192,6 +1192,31 @@ def _v1_checklist_media_context(
     return context
 
 
+def _timed_apply_phase(phase, operation, telemetry_root, telemetry_post_id, /, *args, **kwargs):
+    """Emit bounded milestones before blocking operations, including on a killed apply."""
+    if os.environ.get("UNICORNIO_BATCH_STAGE") != "apply":
+        return operation(*args, **kwargs)
+    started = time.monotonic()
+    fields = {"post_id": telemetry_post_id, "phase": phase}
+    try:
+        append_telemetry(telemetry_root, "v1_apply_phase_started", **fields)
+    except (OSError, ValueError, TypeError):
+        pass
+    returned = False
+    try:
+        result = operation(*args, **kwargs)
+        returned = True
+        return result
+    finally:
+        try:
+            append_telemetry(
+                telemetry_root, "v1_apply_phase_ended", **fields,
+                duration_ms=round((time.monotonic() - started) * 1000), returned=returned,
+            )
+        except (OSError, ValueError, TypeError):
+            pass
+
+
 def _apply_editorial_unlocked(
     client: WordPressClient,
     config: Config,
@@ -1572,7 +1597,8 @@ def _apply_editorial_unlocked(
         if config.media_source_policy == "credit_only" and config.media_operation_timeout_seconds > 0
         else None
     )
-    media_preflight = validate_media_plan(
+    media_preflight = _timed_apply_phase(
+        "media_preflight", validate_media_plan, root, post_id,
         client,
         editorial,
         v1_vision_deadline=v1_vision_deadline,
@@ -1591,7 +1617,8 @@ def _apply_editorial_unlocked(
             else int(post.get("featured_media") or 0) or None
         ),
     )
-    media_results, featured_id, featured_credit = _execute_media_plan(
+    media_results, featured_id, featured_credit = _timed_apply_phase(
+        "media_acquisition", _execute_media_plan, root, post_id,
         editorial, config, client, root, preflight=media_preflight, post_id=post_id,
         v1_vision_deadline=v1_vision_deadline,
         ordinary_game_slots=ordinary_slots,
@@ -1639,13 +1666,15 @@ def _apply_editorial_unlocked(
     ), {})
     if featured_id is None and not config.dry_run and not partial_featured_rejected:
         if technical_cover_only:
-            featured_id = _normalize_existing_featured(
+            featured_id = _timed_apply_phase(
+                "featured_normalization", _normalize_existing_featured, root, post_id,
                 client, config, post, root=root, original_only=True, progress=progress_writes,
             )
         elif v1_original_cover:
             approved_sha = original_cover_check.get("image_sha256") if original_cover_check.get("status") == "passed" else None
             if approved_sha:
-                featured_id = _normalize_existing_featured(
+                featured_id = _timed_apply_phase(
+                    "featured_normalization", _normalize_existing_featured, root, post_id,
                     client, config, post, editorial, root=root, approved_sha=approved_sha,
                     progress=progress_writes,
                 )
@@ -1657,7 +1686,10 @@ def _apply_editorial_unlocked(
                         },
                     }
         else:
-            featured_id = _normalize_existing_featured(client, config, post, editorial, root=root)
+            featured_id = _timed_apply_phase(
+                "featured_normalization", _normalize_existing_featured, root, post_id,
+                client, config, post, editorial, root=root,
+            )
     html = editorial["cleaned_html"]
     if combined_media_results and not config.dry_run:
         plan = [
@@ -1685,7 +1717,8 @@ def _apply_editorial_unlocked(
         if plan:
             html = insert_media(html, plan, listicle=_v1_is_listicle(post, editorial, html))
     editorial_with_media = {**editorial, "cleaned_html": html}
-    content, trailer, trailer_status = compose_final_content(
+    content, trailer, trailer_status = _timed_apply_phase(
+        "composition", compose_final_content, root, post_id,
         editorial_with_media, config, original_link_of(post), root=root
     )
     editorial_with_media = attach_trailer_audit(
@@ -1734,7 +1767,8 @@ def _apply_editorial_unlocked(
     )
     # Tentativas anteriores (antes desta): base do teto deterministico de
     # buscas de imagem. Cada apply falho = 1 busca completa esgotada.
-    checklist = run_pre_publish_checklist(
+    checklist = _timed_apply_phase(
+        "checklist", run_pre_publish_checklist, root, post_id,
         post={
             **post,
             **({"title": {"raw": display_title}} if display_title is not None else {}),
@@ -2235,7 +2269,7 @@ def _apply_editorial_unlocked(
             "images": _images_summary(content, _post_title(post) or editorial["seo"]["title"], image_entities),
         }
 
-    latest = client.get_post(post_id)
+    latest = _timed_apply_phase("prewrite_readback", client.get_post, root, post_id, post_id)
     _require_pending(latest)
     if _post_write_guard_signature(latest) != _post_write_guard_signature(post):
         return {
@@ -2296,12 +2330,15 @@ def _apply_editorial_unlocked(
         }
         # Do not expose READY to the Publisher until the new HTML and its
         # manifest inputs have been confirmed in WordPress.
-        client.update_post(post_id, staged_payload)
-        result = _finish_v1_ready(client, config, root, client.get_post(post_id), manifest)
+        _timed_apply_phase("staged_post_write", client.update_post, root, post_id, post_id, staged_payload)
+        staged_post = _timed_apply_phase("staged_readback", client.get_post, root, post_id, post_id)
+        result = _timed_apply_phase(
+            "ready_commit", _finish_v1_ready, root, post_id, client, config, root, staged_post, manifest,
+        )
     else:
-        result = client.update_post(post_id, update_payload)
+        result = _timed_apply_phase("post_write", client.update_post, root, post_id, post_id, update_payload)
         if final_readback:
-            result = client.get_post(post_id)
+            result = _timed_apply_phase("ready_readback", client.get_post, root, post_id, post_id)
             if not _confirmed_v1_ready(result, manifest, config):
                 raise V1PartialResumeError("ready_readback_mismatch", post_id=post_id)
     # O post saiu do estado de rework: limpa os marcadores para o queue nao

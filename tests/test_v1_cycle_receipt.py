@@ -236,3 +236,121 @@ def test_cli_wordpress_failure_keeps_exit_path_and_sanitizes_receipt(cycle, monk
     assert report["terminal"]["diagnostic"]["exit_code"] == 2
     assert report["terminal"]["diagnostic"]["http_status"] == 503
     assert "private-" not in json.dumps(report)
+
+
+def test_supervised_apply_kill_preserves_post_evidence_and_ignores_later_cards(cycle, monkeypatch, capsys):
+    import subprocess
+    import sys
+
+    from unicornio_editor import cli
+    from unicornio_editor.config import Config
+
+    root, event, read = cycle
+    batch_dir = root / "work" / "batches" / "b-kill"
+    batch_dir.mkdir(parents=True)
+    payload = batch_dir / "editorial.output.json"
+    envelope = {"batch_id": "b-kill", "results": [
+        {"post_id": 1}, {"post_id": 2},
+    ]}
+    payload.write_text(json.dumps(envelope))
+    original_popen = subprocess.Popen
+
+    def fixture_writer(command, **kwargs):
+        if command[1:3] != ["-m", "unicornio_editor.cli"]:
+            return original_popen(command, **kwargs)
+        return original_popen([sys.executable, "-c", """
+import json, sys, time
+from pathlib import Path
+root = Path(sys.argv[1])
+batch = root / "work" / "batches" / "b-kill"
+for post_id in (1, 2):
+    post = root / "backups" / str(post_id)
+    post.mkdir(parents=True)
+    (post / "apply.latest.json").write_text(json.dumps(
+        {"post_id": post_id, "batch_id": "b-kill", "status": "ready"}))
+    (batch / f"apply-{post_id}-attempt.json").write_text(json.dumps(
+        {"post_id": post_id, "batch_id": "b-kill",
+         "status": "returned" if post_id == 1 else "in_progress",
+         "effects_unknown": post_id == 2}))
+time.sleep(30)
+""", str(root)], **kwargs)
+
+    monkeypatch.setattr(cli.subprocess, "Popen", fixture_writer)
+    assert cli.main(["apply-batch", str(payload), "--root", str(root), "--deadline-seconds", "1"]) == 124
+    output = json.loads(capsys.readouterr().out)
+    assert output["receipt_recorded"] is True
+    event("cards", {"cards": [{"id": 3}]})
+    receipt.finish_v1_cycle(root, "deadline_reached")
+    saved = read()
+    interrupted, selection = saved["stages"]
+    assert interrupted["invocation_id"] == output["invocation_id"]
+    assert interrupted["batch_id"] == "b-kill"
+    assert interrupted["input_post_ids"] == [1, 2]
+    assert interrupted["interruption"] == {"exit_code": 124, "deadline_seconds": 1, "effects_unknown": True}
+    assert selection["state"] == "returned"
+    assert saved["unreconciled_commands"] == ["apply-batch"]
+    assert saved["ready_post_ids"] == []
+    assert saved["terminal"]["interrupted_apply"] == [
+        {"invocation_id": output["invocation_id"], "batch_id": "b-kill", "input_post_ids": [1, 2]},
+    ]
+
+    # The second attempt was killed between writing apply.latest and returning.
+    # Neither that same-batch file nor a stale prior batch authorizes replay.
+    expected = {"post_id": 1, "batch_id": "b-kill", "status": "returned", "effects_unknown": False}
+    assert json.loads((batch_dir / "apply-1-attempt.json").read_text()) == expected
+    for batch_id in ("b-kill", "b-stale"):
+        (root / "backups/2/apply.latest.json").write_text(
+            json.dumps({"post_id": 2, "batch_id": batch_id, "status": "ready"})
+        )
+        result = cli._apply_editorial_batch(
+            object(), Config("wordpress", "http://wp.test", "/wp-json/wp/v2", dry_run=False),
+            root, {"batch_id": "b-kill", "items": [{"post_id": 1}, {"post_id": 2}]},
+        )
+        assert result["stopped"] == "apply_batch_requires_reconciliation"
+        assert result["unresolved_post_ids"] == [2]
+        assert not (batch_dir / "apply.manifest.json").exists()
+
+
+def test_supervisor_cannot_override_completed_or_mismatched_invocation(cycle):
+    root, _, read = cycle
+    completed = receipt.start_v1_cycle_stage(root, "apply-batch", input_post_ids=[1])
+    sibling = receipt.start_v1_cycle_stage(root, "apply-batch", input_post_ids=[2])
+    receipt.record_v1_cycle_stage(root, "apply-batch", completed, {"posts": [{"post_id": 1, "status": "ready"}]})
+    assert not receipt.interrupt_v1_apply(root, completed, 180)
+    assert not receipt.interrupt_v1_apply(root, "f" * 32, 180)
+    result = read()
+    assert result["ready_post_ids"] == [1]
+    assert result["stages"][1]["invocation_id"] == sibling
+    assert result["stages"][1]["state"] == "started"
+
+
+def test_apply_phase_does_not_break_work_when_telemetry_fails(tmp_path, monkeypatch):
+    from unicornio_editor import workflow
+
+    monkeypatch.setenv("UNICORNIO_BATCH_STAGE", "apply")
+
+    def unavailable(*_args, **_kwargs):
+        raise OSError("telemetry unavailable")
+
+    monkeypatch.setattr(workflow, "append_telemetry", unavailable)
+    assert workflow._timed_apply_phase("media_preflight", lambda: 42, tmp_path, 1) == 42
+    with pytest.raises(LookupError, match="original failure"):
+        def operation():
+            raise LookupError("original failure")
+        workflow._timed_apply_phase("media_preflight", operation, tmp_path, 1)
+
+
+def test_supervised_apply_child_records_its_own_result_without_new_stage(cycle, monkeypatch):
+    from unicornio_editor import cli
+
+    root, _, read = cycle
+    monkeypatch.setenv("WORDPRESS_URL", "https://wp.test")
+    payload = root / "invalid.json"
+    payload.write_text('{"batch_id":"bad-batch","results":"invalid"}')
+    monkeypatch.chdir(root)
+    result = cli.main(["apply-batch", str(payload), "--root", str(root), "--deadline-seconds", "15"])
+    assert result == 2
+    stage, = read()["stages"]
+    assert stage["batch_id"] == "bad-batch"
+    assert stage["state"] == "failed"
+    assert stage["command_failure"]["exit_code"] == 2

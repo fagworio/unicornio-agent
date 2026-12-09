@@ -151,23 +151,29 @@ def _outcomes(value) -> list[dict]:
     return result
 
 
-def _artifact(root: Path, path, *keys: str) -> list[dict]:
+def _artifact_payload(root: Path, path) -> dict:
     # Only inspect bounded files under the project, and copy no prose, URLs, or paths.
     if not isinstance(path, (str, Path)) or not path:
-        return []
+        return {}
     try:
         source = Path(path).resolve(strict=True)
         if not source.is_relative_to(root.resolve()) or not source.is_file():
-            return []
+            return {}
         with source.open("rb") as handle:
             data = handle.read(1_000_001)
         payload = json.loads(data) if len(data) <= 1_000_000 else None
         if isinstance(payload, dict):
-            for key in keys:
-                if isinstance(payload.get(key), list):
-                    return _rows(payload[key])
+            return payload
     except (OSError, ValueError, RuntimeError):
         pass
+    return {}
+
+
+def _artifact(root: Path, path, *keys: str) -> list[dict]:
+    payload = _artifact_payload(root, path)
+    for key in keys:
+        if isinstance(payload.get(key), list):
+            return _rows(payload[key])
     return []
 
 
@@ -184,7 +190,7 @@ def _summary(receipt: dict) -> None:
         rows = event.get("post_results", [])
         sets["remaining"].update(inputs - handled)
         revisions.add(event.get("checkout_source_sha"))
-        if event["state"] == "started":
+        if event["state"] in {"started", "interrupted"}:
             running.append(event["command"])
         if stage == "selection":
             offered = set(event.get("selected_post_ids", []))
@@ -276,6 +282,12 @@ def start_v1_cycle_stage(
     keys = ("results", "items") if command == "apply-batch" else ("posts",)
     inputs = _ids([*(input_post_ids or ()), *_post_ids(_artifact(root, input_path, *keys))])
     sha = _checked_out_revision(root)
+    batch_id = _artifact_payload(root, input_path).get("batch_id") if command == "apply-batch" else None
+    batch_identity = (
+        {"batch_id": batch_id}
+        if isinstance(batch_id, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,79}", batch_id)
+        else {}
+    )
 
     def start(receipt):
         receipt.update(status="open", terminal_reason="unconfirmed")
@@ -286,7 +298,7 @@ def start_v1_cycle_stage(
         receipt["stages"].append({
             "invocation_id": invocation, "command": command, "stage": _STAGES[command],
             "state": "started", "started_at": _now(), "input_post_ids": inputs,
-            "checkout_source_sha": sha,
+            "checkout_source_sha": sha, **batch_identity,
         })
         return True
 
@@ -370,6 +382,29 @@ def record_v1_cycle_stage(
     _update(root, run_id, record)
 
 
+def interrupt_v1_apply(root: Path, invocation: str | None, deadline_seconds: int) -> bool:
+    """Record only a deadline observed by the supervising process."""
+    if not invocation or not (run_id := _run_id()):
+        return False
+
+    def interrupt(receipt):
+        for stage in receipt["stages"]:
+            if stage.get("invocation_id") == invocation and stage.get("command") == "apply-batch":
+                # The child may have persisted its result just before termination.
+                # Never overwrite that evidence, even if its process did not exit.
+                if stage.get("state") != "started":
+                    return False
+                stage.update(
+                    state="interrupted", ended_at=_now(), command_stop_kind="timeout",
+                    interruption={"exit_code": 124, "deadline_seconds": deadline_seconds,
+                                  "effects_unknown": True},
+                )
+                return True
+        return False
+
+    return _update(root, run_id, interrupt) is not None
+
+
 def finish_v1_cycle(root: Path, reason: str) -> dict:
     if reason not in V1_CYCLE_FINISH_REASONS or not (run_id := _run_id()):
         return {"status": "not_recorded"}
@@ -404,6 +439,14 @@ def finish_v1_cycle(root: Path, reason: str) -> dict:
                     **last.get("command_failure", {}),
                 }
             terminal["diagnostic"] = diagnostic
+        interrupted = [
+            {"invocation_id": stage["invocation_id"],
+             **({"batch_id": stage["batch_id"]} if "batch_id" in stage else {}),
+             "input_post_ids": stage["input_post_ids"]}
+            for stage in receipt["stages"] if stage.get("state") == "interrupted"
+        ]
+        if interrupted:
+            terminal["interrupted_apply"] = interrupted
         receipt.update(status="closed", terminal_reason=actual, terminal=terminal)
         return True
 

@@ -485,3 +485,16 @@ de erro, HTML ou URLs. `evidence=not_recorded` significa que o orquestrador
 declarou a falha, mas o recibo não comprova a causa. Consulte a mesma
 sessão do cron; não aumente o orçamento ou reexecute trabalhos já aplicados
 com base apenas no motivo terminal.
+
+
+### Prazo do apply V1
+
+Para sessões Hermes de 180 s, use `apply-batch --deadline-seconds 180` e deixe
+a ferramenta externa com pequena folga para persistir a evidência. O prazo do
+escritor não muda. Exit 124 supervisionado registra a invocação e lote exatos,
+sem presumir que todos os IDs foram tocados. Eventos `v1_apply_phase_started` e
+`v1_apply_phase_ended` mostram as etapas e duração, sem payloads. Feche a sessão
+como `deadline_reached`; não faça replay do lote após um apply interrompido.
+Use tentativa, manifesto, snapshot, progresso de mídia e readback autenticado
+para conferir os efeitos; não apague anexos nem confirme READY por ausência
+de resposta. O CLI recusa reexecutar lotes com tentativas ainda inconclusivas.

@@ -7,7 +7,9 @@ import hashlib
 import json
 import os
 import re
+import signal
 import sqlite3
+import subprocess
 import sys
 import time
 from collections.abc import Sequence
@@ -72,7 +74,7 @@ from .pipeline_v2.model import MEDIA_CANDIDATE_REPLACEMENT_RESERVE
 from .session_budget import SessionBudgetError
 from .wordpress import WordPressClient, WordPressError
 from .v1_cycle_receipt import (
-    V1_CYCLE_FINISH_REASONS, finish_v1_cycle, record_v1_cycle_stage, start_v1_cycle_stage,
+    V1_CYCLE_FINISH_REASONS, finish_v1_cycle, interrupt_v1_apply, record_v1_cycle_stage, start_v1_cycle_stage,
 )
 
 
@@ -497,6 +499,10 @@ def build_parser() -> argparse.ArgumentParser:
     )
     apply_batch_parser.add_argument("batch_file", type=Path)
     apply_batch_parser.add_argument("--root", type=Path, default=Path("."))
+    apply_batch_parser.add_argument(
+        "--deadline-seconds", type=int, choices=range(1, 180 + 1), metavar="1..180",
+        help="supervisiona o prazo do apply; exit 124 exige conferir os efeitos antes de repetir",
+    )
     apply_batch_parser.add_argument(
         "--dry-run",
         action="store_true",
@@ -1407,6 +1413,7 @@ def _apply_editorial_batch(
     *,
     dry_run: bool = False,
     compact: bool = True,
+    cycle_invocation: str | None = None,
 ) -> dict[str, Any]:
     """Apply a validated batch one post at a time.
 
@@ -1422,9 +1429,32 @@ def _apply_editorial_batch(
     )
 
     apply_dry_run = dry_run or config.dry_run
+    batch_id = str(batch["batch_id"])
+    if not apply_dry_run:
+        unresolved = []
+        for item in batch["items"]:
+            post_id = int(item["post_id"])
+            for attempt in batch_directory(root, batch_id).glob(f"apply-{post_id}-*.json"):
+                try:
+                    saved = json.loads(attempt.read_text(encoding="utf-8"))
+                    resolved_attempt = (
+                        saved.get("post_id") == post_id and saved.get("batch_id") == batch_id
+                        and saved.get("status") == "returned" and saved.get("effects_unknown") is not True
+                    )
+                except (OSError, ValueError, AttributeError):
+                    resolved_attempt = False
+                if not resolved_attempt:
+                    unresolved.append(post_id)
+                    break
+        if unresolved:
+            return {
+                "status": "blocked", "batch_id": batch_id, "posts": [],
+                "stopped": "apply_batch_requires_reconciliation",
+                "remaining_post_ids": [int(item["post_id"]) for item in batch["items"]],
+                "unresolved_post_ids": unresolved,
+            }
     lock_skips = session_budget.skipped_locked_posts(root, config)
     epoch = load_epoch_protection(root)
-    batch_id = str(batch["batch_id"])
     outcomes: list[dict[str, Any]] = []
     stopped = ""
     remaining: list[int] = []
@@ -1809,6 +1839,7 @@ def _apply_editorial_batch(
                 _write_audit(attempt_path, {
                     "batch_id": batch_id, "post_id": post_id, "status": "in_progress",
                     "effects_unknown": True, "started_at_unix": time.time(),
+                    **({"cycle_invocation_id": cycle_invocation} if cycle_invocation else {}),
                 })
 
             result = None
@@ -1835,10 +1866,14 @@ def _apply_editorial_batch(
                     ),
                 )
                 audit = root / "backups" / str(post_id) / "apply.latest.json"
-                _write_audit(audit, {**result, "batch_id": batch_id})
+                _write_audit(audit, {
+                    **result, "batch_id": batch_id,
+                    **({"attempt_receipt": attempt_path.stem} if attempt_path else {}),
+                })
                 if attempt_path is not None:
                     _write_audit(attempt_path, {
                         "batch_id": batch_id, "post_id": post_id, "status": "returned",
+                        **({"cycle_invocation_id": cycle_invocation} if cycle_invocation else {}),
                         "result_status": result.get("status"),
                         "wordpress_changed": result.get("wordpress_changed"),
                         "effects": result.get("effects"),
@@ -4318,6 +4353,43 @@ def _enriquecer_candidatos(
     return aprovados, rejeitados, deferidos
 
 
+
+_APPLY_INVOCATION_ENV = "UNICORNIO_V1_APPLY_INVOCATION"
+
+
+def _supervise_apply_batch(args: argparse.Namespace) -> int:
+    """Own the deadline outside the writer so a killed writer cannot lose it."""
+    invocation = start_v1_cycle_stage(args.root, "apply-batch", input_path=args.batch_file)
+    command = [sys.executable, "-m", "unicornio_editor.cli", "apply-batch",
+               str(args.batch_file), "--root", str(args.root)]
+    if args.media_manifest is not None:
+        command.extend(("--media-manifest", str(args.media_manifest)))
+    if args.compact:
+        command.append("--compact")
+    if args.dry_run:
+        command.append("--dry-run")
+    env = {**os.environ, _APPLY_INVOCATION_ENV: invocation or "-"}
+    with subprocess.Popen(command, env=env, start_new_session=True) as child:
+        try:
+            result = child.wait(timeout=args.deadline_seconds)
+        except (subprocess.TimeoutExpired, KeyboardInterrupt) as exc:
+            try:
+                os.killpg(child.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            child.wait()
+            if isinstance(exc, KeyboardInterrupt):
+                raise
+            recorded = interrupt_v1_apply(args.root, invocation, args.deadline_seconds)
+            print(json.dumps({
+                "status": "apply_deadline_reached", "exit_code": 124,
+                "invocation_id": invocation, "receipt_recorded": recorded,
+                "effects": "require_reconciliation",
+            }), flush=True)
+            return 124
+    return result if result >= 0 else 128 - result
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     if args.command is None:
@@ -4327,6 +4399,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         result = finish_v1_cycle(args.root, args.reason)
         print(json.dumps(result, ensure_ascii=False))
         return 0
+    if args.command == "apply-batch" and args.deadline_seconds is not None:
+        return _supervise_apply_batch(args)
     cycle_root = getattr(args, "root", Path("."))
     cycle_ids = getattr(args, "post_ids", None) or ((args.post_id,) if args.command == "apply" else ())
     cycle_input = (
@@ -4334,9 +4408,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         else getattr(args, "batch_file", None) if args.command in {"apply-batch", "media-resolve-batch"}
         else None
     )
-    cycle_attempt = start_v1_cycle_stage(
-        cycle_root, args.command, input_post_ids=cycle_ids, input_path=cycle_input,
-    )
+    inherited_invocation = os.environ.pop(_APPLY_INVOCATION_ENV, None)
+    if args.command == "apply-batch" and inherited_invocation:
+        cycle_attempt = inherited_invocation if re.fullmatch(r"[0-9a-f]{32}", inherited_invocation) else None
+    else:
+        cycle_attempt = start_v1_cycle_stage(
+            cycle_root, args.command, input_post_ids=cycle_ids, input_path=cycle_input,
+        )
 
     def cycle_result(
         result: dict | None = None, *, error_kind: str | None = None,
@@ -5120,6 +5198,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 batch,
                 dry_run=bool(args.dry_run),
                 compact=bool(args.compact),
+                cycle_invocation=cycle_attempt,
             )
             if media_assembly is not None:
                 result["media_plan_assembly"] = media_assembly

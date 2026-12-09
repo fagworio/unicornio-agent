@@ -39,7 +39,7 @@ unicornio-editor editorial-generate-batch "$EDITORIAL_INPUT" --root .
 unicornio-editor media-resolve-batch \
   work/batches/BATCH_ID/media.input.json --compact --root .
 unicornio-editor apply-batch work/batches/BATCH_ID/editorial.output.json \
-  --compact --root .
+  --compact --root . --deadline-seconds 180
 ```
 
 `editorial-generate-batch` calcula o déficit de mídia usando o HTML editorial
@@ -149,6 +149,17 @@ Ao encerrar a **sessão inteira** (não após cada microlote), registre o motivo
 Sem esse encerramento, as etapas já observadas permanecem no recibo local como
 sessão aberta; saída zero de um comando não prova conclusão da sessão. O
 recibo não substitui o manifesto READY nem autoriza alterações no WordPress.
+
+<!-- v1-apply-deadline:start -->
+Ao usar o prazo de apply de 180 s, execute `apply-batch --deadline-seconds 180`
+com prazo externo da ferramenta superior (por exemplo, 195 s, apenas para o
+supervisor gravar o recibo). Isso não aumenta o prazo do processo escritor.
+Se receber exit 124 ou o apply não retornar, não execute outro `cards` nem
+repita o lote nesta sessão. Encerre com `deadline_reached` e preserve efeitos
+parciais; reconcilie por invocação, lote, recibo individual e GET autenticado.
+Um sibling já concluído não precisa de nova gravação. Um `apply.latest.json`
+sem confirmação da tentativa atual não libera a retomada.
+<!-- v1-apply-deadline:end -->
 <!-- v1-cycle-receipt:end -->
 
 ### Bloqueios individuais de lock em batches
