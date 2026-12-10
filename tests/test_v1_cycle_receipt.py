@@ -377,3 +377,15 @@ def test_cooperative_deferral_is_not_ready_or_a_killed_command(cycle):
     assert saved["remaining_post_ids"] == [1]
     assert saved["unreconciled_commands"] == []
     assert saved["stages"][-1]["post_results"][0]["reason_category"] == "time_budget"
+
+
+def test_budget_caps_media_calls_and_preserves_a_sibling_margin():
+    import time
+    from unicornio_editor.apply_budget import ApplyBudget, ApplyDeferred
+
+    deadline = time.monotonic() + 60
+    budget = ApplyBudget(deadline, http_timeout=10, has_sibling=True)
+    assert 0 < budget.media_timeout(90, "featured_vision", calls=2) <= 12.5
+    assert budget.media_timeout(1, "featured_vision") == 1
+    with pytest.raises(ApplyDeferred, match="featured_vision"):
+        ApplyBudget(time.monotonic() + 30, http_timeout=10, has_sibling=True).media_timeout(90, "featured_vision")

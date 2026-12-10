@@ -24,6 +24,12 @@ class ApplyBudget:
         if self.batch_deadline - time.monotonic() <= 5 + requests * self.http_timeout:
             raise ApplyDeferred(phase)
 
+    def media_timeout(self, timeout: float, phase: str, *, calls: int = 1) -> float:
+        time_left = self.media_deadline() - time.monotonic()
+        if time_left <= 0:
+            raise ApplyDeferred(phase)
+        return min(timeout, time_left / calls)
+
     def media_deadline(self) -> float:
         # Prefer to leave enough time for compose/check/write/verify and at
         # least one cheap attempt on an untouched sibling.

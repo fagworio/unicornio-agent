@@ -4871,13 +4871,17 @@ def _execute_media_plan(
                         else:
                             try:
                                 vision_input = prepare_vision_image_input_from_path(webp)
+                                timeout = float(getattr(config, "vision_timeout", config.http_timeout))
+                                if budget is not None:
+                                    # This path can issue a second call at high detail.
+                                    timeout = budget.media_timeout(timeout, "featured_vision", calls=2)
                                 decision = verify_image_subject_decision(
                                     image_url=vision_input,
                                     subject=subject,
                                     api_key=config.vision_api_key,
                                     base_url=config.vision_base_url,
                                     model=config.vision_model,
-                                    timeout=float(getattr(config, "vision_timeout", config.http_timeout)),
+                                    timeout=timeout,
                                     context=(
                                         f"{resolve_editorial_identity(vision_editorial).get('news_context')} | validação final da featured"
                                         if resolve_editorial_identity(vision_editorial).get("news_context")
