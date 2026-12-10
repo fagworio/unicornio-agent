@@ -154,6 +154,10 @@ recibo não substitui o manifesto READY nem autoriza alterações no WordPress.
 Ao usar o prazo de apply de 180 s, execute `apply-batch --deadline-seconds 180`
 com prazo externo da ferramenta superior (por exemplo, 195 s, apenas para o
 supervisor gravar o recibo). Isso não aumenta o prazo do processo escritor.
+`apply_time_deferred` é uma pausa limpa por ID, não rejeição nem falha global.
+Não repita esse ID na mesma sessão. Preserve os anexos já confirmados e siga
+com os outros IDs elegíveis enquanto houver margem. Um retorno normal com
+`stopped=deadline_reached` deixa os IDs restantes para outro ciclo.
 Se receber exit 124 ou o apply não retornar, não execute outro `cards` nem
 repita o lote nesta sessão. Encerre com `deadline_reached` e preserve efeitos
 parciais; reconcilie por invocação, lote, recibo individual e GET autenticado.

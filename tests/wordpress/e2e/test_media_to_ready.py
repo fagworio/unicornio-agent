@@ -3188,3 +3188,118 @@ def test_v1_published_coverage_defers_only_same_event(wordpress_e2e_case, monkey
         "related_published_id": published, "media_post_ids": [sibling],
         "deferred_wp_unchanged": True,
     })
+
+
+def test_v1_apply_time_deferral_keeps_uploaded_asset_and_advances_sibling(wordpress_e2e_case, monkeypatch):
+    import time
+
+    from unicornio_editor.apply_budget import ApplyBudget, ApplyDeferred
+    from unicornio_editor.manifest import manifest_matches, parse_manifest
+
+    case = wordpress_e2e_case
+    first_id = case.post_id("v1_time_deferred_first")
+    sibling_id = case.post_id("v1_time_deferred_sibling")
+    with ControlledSource() as source:
+        source_url = f"{source.base_url}/article"
+        editorial = _automatic_pipeline_editorial()
+        _persist_audited_trailer_absence(case.root, editorial)
+        for post_id in (first_id, sibling_id):
+            case.client.update_post(post_id, {
+                "title": editorial["seo"]["title"], "content": {"raw": editorial["cleaned_html"]},
+                "featured_media": 0,
+                "meta": {"original_link": source_url, "_hermes_state": "new"},
+            })
+        before = case.client.get_post(first_id)
+        config = _automatic_pipeline_config(case, source, first_id)
+        batch_id = "v1-cooperative-apply-real-rest"
+        monkeypatch.setenv("HERMES_SESSION_ID", batch_id)
+        prepared = prepare_batch(case.client, config, case.root, [first_id, sibling_id], batch_id=batch_id)
+        assert prepared["prepared"] == 2, prepared
+        generated = {"batch_id": batch_id, "results": [
+            {"post_id": post_id, "status": "ok", "editorial": editorial}
+            for post_id in (first_id, sibling_id)
+        ]}
+        media = build_media_resolve_batch_input(generated, case.root)
+        requests = load_media_resolve_batch(media["path"])["posts"]
+        candidates = discover_article_source_candidates(
+            source_url, subject="Hollow Knight Silksong", limit=8, stats={},
+            url_policy="off", root=case.root,
+        )
+        assert len(candidates) == 3
+        candidates.sort(key=lambda row: "key-art" not in row["direct_image_url"])
+        manifest = Path(media["path"]).with_name("media.manifest.json")
+        manifest.write_text(json.dumps({
+            "batch_id": batch_id, "posts": [
+                {**request, "candidates": [{**row, "verdict": "deterministic_match"} for row in candidates]}
+                for request in requests
+            ],
+        }))
+        output = manifest.with_name("editorial.output.json")
+        output.write_text(json.dumps(generated))
+
+        def load_batch():
+            batch = resolve_batch_editorial_defaults(
+                case.client, load_editorial_batch(output), root=case.root, config=config,
+            )
+            return merge_media_manifest_into_editorial(batch, manifest)[0]
+
+        require = ApplyBudget.require
+        upload_boundaries = 0
+        uploads = []
+        upload_media = case.client.upload_media
+
+        def count_upload(*args, **kwargs):
+            asset = upload_media(*args, **kwargs)
+            uploads.append(asset["id"])
+            return asset
+
+        monkeypatch.setattr(case.client, "upload_media", count_upload)
+
+        def defer_second_upload(self, phase, *, requests=1):
+            nonlocal upload_boundaries
+            if self.has_sibling and phase == "inline_upload":
+                upload_boundaries += 1
+                if upload_boundaries == 2:
+                    raise ApplyDeferred(phase)
+            return require(self, phase, requests=requests)
+
+        monkeypatch.setattr(ApplyBudget, "require", defer_second_upload)
+        first = _apply_editorial_batch(
+            case.client, config, case.root, load_batch(), apply_deadline=time.monotonic() + 180,
+        )
+        assert [row["status"] for row in first["posts"]] == ["deferred", "ready"], first
+        after = case.client.get_post(first_id)
+        assert _snapshot(after) == _snapshot(before) and after["meta"] == before["meta"]
+        checkpoint = case.root / "backups" / str(first_id) / "editorial.partial.json"
+        progress = json.loads(checkpoint.read_text())["v1_media_progress"]
+        assert not progress["intents"] and len(progress["rows"]) == 1, progress
+        retained = progress["rows"][0]
+        assert case.client.get_media(retained["media_id"])["source_url"] == retained["media_url"]
+        assert len(uploads) == 4 and uploads[0] == retained["media_id"]
+        assert json.loads((case.root / "work/locks" / f"{first_id}.lock").read_text())["released"] is True
+        assert case.client.get_post(sibling_id)["meta"]["_hermes_state"] == "ready"
+
+        monkeypatch.setattr(ApplyBudget, "require", require)
+        monkeypatch.setenv("HERMES_SESSION_ID", batch_id + "-retry")
+        retry = _apply_editorial_batch(
+            case.client, config, case.root, load_batch(), compact=False, apply_deadline=time.monotonic() + 180,
+        )
+        assert [item["status"] for item in retry["posts"]] == ["ready", "noop"], retry
+        assert len(uploads) == 6  # Only the two assets not already verified.
+        completed = case.client.get_post(first_id)
+        ready_manifest = parse_manifest(completed["meta"]["_hermes_ready_manifest"])
+        assert manifest_matches(
+            completed, ready_manifest, completed["meta"]["_hermes_ready_hash"], policy_version=config.policy_version,
+        )
+        url = retained["media_url"]
+        body = completed["content"]["raw"]
+        assert completed["status"] == "pending"
+        if retained.get("featured"):
+            assert completed["featured_media"] == retained["media_id"]
+        else:
+            assert body.count(url) == 1
+        case.observations.append({
+            "scenario": "v1_apply_time_deferral",
+            "post_id": first_id, "retained_media_id": retained["media_id"],
+            "released_lock": True, "sibling_ready_post_id": sibling_id, "ready_readback": True,
+        })

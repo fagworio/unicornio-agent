@@ -32,7 +32,7 @@ _APPLIED = {"ready", "partial", "needs_rework", "skipped", "uncertain", "awaitin
 _REFUSED = {"lock_blocked", "quarantined", "not_eligible", "blocked", "preflight_blocked"}
 _DISPOSED = _APPLIED | _REFUSED | {"noop", "needs_retry"}
 _STATUSES = _DISPOSED | {
-    "prepared", "ok", "preflight_error", "budget_blocked", "integrity_blocked", "dry_run", "error",
+    "prepared", "ok", "preflight_error", "budget_blocked", "integrity_blocked", "dry_run", "error", "deferred",
 }
 _POST_REASON_GROUPS = {
     "editorial_structure": {
@@ -52,6 +52,7 @@ _POST_REASON_GROUPS = {
     },
     "readback_integrity": {"ready_readback_mismatch"},
     "dependency": {"editorial_provider_retry", "post_unavailable"},
+    "time_budget": {"apply_time_deferred"},
 }
 _POST_REASONS = {
     code: group for group, codes in _POST_REASON_GROUPS.items() for code in codes
@@ -145,7 +146,7 @@ def _outcomes(value) -> list[dict]:
         if isinstance(code, str) and code in _POST_REASONS:
             item["reason_code"] = code
             item["reason_category"] = _POST_REASONS[code]
-        if any(isinstance(row.get(k), str) and row[k] for k in ("not_before", "next_retry_at")):
+        if status == "deferred" or any(isinstance(row.get(k), str) and row[k] for k in ("not_before", "next_retry_at")):
             item["deferred"] = True
         result.append(item)
     return result

@@ -810,3 +810,64 @@ def test_prepared_partial_without_optional_binding_reaches_generator(
     assert Path(mixed["editorial_input"]).is_file()
     assert retained.read_bytes() == manifest_bytes
     assert client.posts == initial
+
+
+def test_cooperative_apply_deferral_releases_lock_and_advances_sibling(tmp_path, configure, monkeypatch):
+    import copy
+    import json
+    import time
+    import test_workflow as wf
+    from unicornio_editor.apply_budget import ApplyBudget, ApplyDeferred, current_apply_budget
+
+    class MixedClient(wf.FakeClient):
+        def get_post(self, post_id):
+            return self.posts[post_id]
+
+        def update_post(self, post_id, payload):
+            self.post = self.get_post(post_id)
+            return super().update_post(post_id, payload)
+
+    post = wf.WorkflowTests().post()
+    client = MixedClient(post)
+    client.posts = {i: {**copy.deepcopy(post), "id": i} for i in (1, 2)}
+    before = copy.deepcopy(client.posts[1])
+    monkeypatch.setenv("HERMES_SESSION_ID", "cooperative-apply")
+    require = ApplyBudget.require
+
+    def slow_first(self, phase, *, requests=1):
+        if self.has_sibling and phase == "ready_commit":
+            raise ApplyDeferred(phase)
+        return require(self, phase, requests=requests)
+
+    monkeypatch.setattr(ApplyBudget, "require", slow_first)
+    batch = {"schema_version": 1, "batch_id": "cooperative", "items": [
+        {"post_id": i, "editorial": wf.editorial_payload()} for i in (1, 2)
+    ]}
+    result = _apply_editorial_batch(client, configure, tmp_path, batch, apply_deadline=time.monotonic() + 180)
+    assert [(row["post_id"], row["status"]) for row in result["posts"]] == [(1, "deferred"), (2, "ready")]
+    assert result["posts"][0]["phase"] == "ready_commit"
+    assert client.posts[1] == before
+    assert [post_id for post_id, _ in client.updated] == [2]
+    assert json.loads((tmp_path / "work/locks/1.lock").read_text())["released"] is True
+    attempt, = (tmp_path / "work/batches/cooperative").glob("apply-1-*.json")
+    audit = json.loads(attempt.read_text())
+    assert audit["status"] == "returned" and audit["result_status"] == "deferred"
+    assert not audit.get("deadline_interrupted")
+    assert current_apply_budget.get() is None
+    monkeypatch.setenv("HERMES_SESSION_ID", "cooperative-apply-next")
+    monkeypatch.setattr(ApplyBudget, "require", require)
+    retry = _apply_editorial_batch(client, configure, tmp_path, batch, apply_deadline=time.monotonic() + 180)
+    assert [(row["post_id"], row["status"]) for row in retry["posts"]] == [(1, "ready"), (2, "noop")]
+
+
+def test_cooperative_apply_does_not_start_post_without_time(tmp_path, configure):
+    import time
+
+    output = _apply_editorial_batch(object(), configure, tmp_path, {
+        "schema_version": 1, "batch_id": "no-time",
+        "items": [{"post_id": 1}, {"post_id": 2}],
+    }, apply_deadline=time.monotonic() + 2)
+    assert output["stopped"] == "deadline_reached"
+    assert output["remaining_post_ids"] == [1, 2]
+    assert not output["posts"]
+    assert not (tmp_path / "work/locks").exists()

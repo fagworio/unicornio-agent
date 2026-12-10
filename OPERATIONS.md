@@ -499,3 +499,17 @@ Use tentativa, manifesto, snapshot, progresso de mídia e readback autenticado
 para conferir os efeitos; não apague anexos nem confirme READY por ausência
 de resposta. O CLI recusa reexecutar lotes com tentativas marcadas como interrompidas pelo
 supervisor; isso não muda a reconciliação de erros que retornaram normalmente.
+
+### Orçamento cooperativo do apply V1
+
+O cron continua com 180 s por comando `apply-batch`, não por post. A
+invocação supervisionada repassa seu prazo monotônico para o escritor. Quando
+a margem não comporta a próxima fase, o post volta como `apply_time_deferred`
+com a fase no recibo por tentativa; não é rejeição editorial, não zera as
+tentativas e não gera READY. Outros itens ainda podem avançar se houver tempo.
+A mídia já confirmada permanece no journal existente e volta a ser verificada
+na retomada. O conteúdo e o hash READY continuam sujeitos ao readback WordPress.
+
+O corte duro continua registrando `deadline_interrupted` e exige verificação
+do efeito. Este mecanismo não libera locks deixados por cortes anteriores,
+não roda reconciliação do Publisher e não muda a janela de publicação.

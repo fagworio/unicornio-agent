@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterable, cast
 from urllib.parse import urlparse
 
+from .apply_budget import ApplyDeferred, current_apply_budget
 from .backup import SnapshotStore, atomic_write_text
 from .builder import BuilderError, append_canonical_footer
 from .checklist import _canonical_image_url, run_pre_publish_checklist, v1_image_quota
@@ -964,6 +965,9 @@ def _resume_v1_final_write(
             for row in rows
         ):
             raise V1PartialResumeError("ready_readback_mismatch", post_id=post_id)
+        budget = current_apply_budget.get()
+        if budget is not None:
+            budget.require("resume_ready_commit", requests=2)
         _finish_v1_ready(client, config, root, post, manifest)
         return {
             "post_id": post_id, "status": "ready", "state": STATE_READY,
@@ -1242,6 +1246,9 @@ def _apply_editorial_unlocked(
     publish: o publish-ready apenas confirma o hash.
     """
     started_at = time.monotonic()
+    batch_budget = current_apply_budget.get()
+    if batch_budget is not None:
+        batch_budget.require("post_read", requests=2)
     post = client.get_post(post_id)
     _require_pending(post)
     resolved = resolve_post_eligibility(post, root)
@@ -1395,6 +1402,8 @@ def _apply_editorial_unlocked(
                         "post_id": post_id, "status": "preflight_blocked",
                         "error_code": exc.code, "reason": str(exc), "wordpress_changed": False,
                     }
+    if batch_budget is not None:
+        batch_budget.require("editorial_preflight", requests=2)
     if on_work_started is not None:
         on_work_started()
     attempts_before = eligibility.attempts
@@ -1463,7 +1472,8 @@ def _apply_editorial_unlocked(
         }
     if decision == "process":
         editorial = resolve_editorial_defaults(editorial, post)
-    _save_editorial_latest(root, post_id, editorial)
+    if batch_budget is None or decision == "skip":
+        _save_editorial_latest(root, post_id, editorial)
     if decision == "skip":
         # SKIPPED = zero alteracao de conteudo no WordPress (o motivo do skip
         # pode ser justamente o conteudo nao pertencer ao portal). Persistir
@@ -1597,6 +1607,13 @@ def _apply_editorial_unlocked(
         if config.media_source_policy == "credit_only" and config.media_operation_timeout_seconds > 0
         else None
     )
+    if batch_budget is not None:
+        media_deadline = batch_budget.media_deadline()
+        if time.monotonic() >= media_deadline:
+            raise ApplyDeferred("media_preflight")
+        v1_vision_deadline = (
+            min(v1_vision_deadline, media_deadline) if v1_vision_deadline is not None else media_deadline
+        )
     media_preflight = _timed_apply_phase(
         "media_preflight", validate_media_plan, root, post_id,
         client,
@@ -1647,6 +1664,8 @@ def _apply_editorial_unlocked(
             "wordpress_changed": False, "error_code": "retained_media_upload_uncertain",
             "media_plan_results": media_results,
         }
+    if batch_budget is not None:
+        batch_budget.require("featured_and_composition", requests=2)
     combined_media_results = prior_media + [
         item for item in media_results
         if item.get("media_url") and not item.get("featured")
@@ -1726,7 +1745,8 @@ def _apply_editorial_unlocked(
     )
     # Atualiza o artefato durável com o resultado determinístico da busca. Em
     # uma revalidação STALE, o checklist consegue auditar por que não há embed.
-    _save_editorial_latest(root, post_id, editorial_with_media)
+    if batch_budget is None:
+        _save_editorial_latest(root, post_id, editorial_with_media)
     if featured_credit and not config.dry_run:
         content = append_featured_credit(content, featured_credit)
     inline_normalization: list[dict[str, Any]] = []
@@ -1741,7 +1761,20 @@ def _apply_editorial_unlocked(
         # em formato errado (JPEG/PNG) viram WebP local automaticamente —
         # problema técnico não volta ao modelo. Irrelevantes ficam como estão:
         # o gate relevancia_imagens bloqueia e o agente corrige.
+        if batch_budget is not None and any(
+            not str(item.get("src") or "").lower().split("?", 1)[0].endswith(".webp")
+            and image_is_relevant(
+                alt_text=str(item.get("alt") or ""), credit_text=str(item.get("caption") or ""),
+                source_url=str(item.get("src") or ""), entities=image_entities,
+            )
+            for item in iter_content_images(content)
+        ):
+            batch_budget.require("legacy_inline_normalization", requests=5)
         content, inline_normalization = _normalize_inline_images(client, config, content, image_entities)
+    # This legacy normalizer has no upload journal. Do not introduce a new
+    # cooperative pause after it may have sent media. The hard cutoff and
+    # reconciliation protections still apply to uncertain writes.
+    can_defer = not any(row.get("status") in {"normalized", "error"} for row in inline_normalization)
     # Use the same cleaned body for the checklist, manifest, and WordPress write.
     # Do not remove paragraph boundaries after using positional media plans.
     # Fresh assembled plans already remove blank spacers before slot selection.
@@ -1767,6 +1800,8 @@ def _apply_editorial_unlocked(
     )
     # Tentativas anteriores (antes desta): base do teto deterministico de
     # buscas de imagem. Cada apply falho = 1 busca completa esgotada.
+    if batch_budget is not None and can_defer:
+        batch_budget.require("checklist", requests=2)
     checklist = _timed_apply_phase(
         "checklist", run_pre_publish_checklist, root, post_id,
         post={
@@ -1794,6 +1829,8 @@ def _apply_editorial_unlocked(
     # que o publish-ready bloquearia depois. O editorial fica arquivado em
     # editorial.blocked.json (rascunho preservado em editorial.draft.json) e
     # o post volta à fila de rework com backoff (30m/2h -> AWAITING_HUMAN).
+    if batch_budget is not None and can_defer:
+        batch_budget.require("checklist_commit", requests=2)
     if not config.dry_run:
         failed_items = [
             item
@@ -2316,6 +2353,8 @@ def _apply_editorial_unlocked(
         update_payload["featured_media"] = featured_id
     final_readback = progress_writes is not None and bool(progress_writes.record["rows"] or display_title)
     staged = final_readback and (media_progress is not None or display_title is not None)
+    if batch_budget is not None and can_defer:
+        batch_budget.require("ready_commit", requests=4 if staged else 2)
     if final_readback:
         assert progress_writes is not None
         progress_writes.record.update(ready_manifest=manifest, ready_staged=staged)
@@ -2337,10 +2376,14 @@ def _apply_editorial_unlocked(
         )
     else:
         result = _timed_apply_phase("post_write", client.update_post, root, post_id, post_id, update_payload)
-        if final_readback:
+        if final_readback or batch_budget is not None:
             result = _timed_apply_phase("ready_readback", client.get_post, root, post_id, post_id)
             if not _confirmed_v1_ready(result, manifest, config):
                 raise V1PartialResumeError("ready_readback_mismatch", post_id=post_id)
+    if batch_budget is not None:
+        # A legacy post without state metadata treats .latest as READY. A
+        # cooperative pause must leave only its draft and verified media.
+        _save_editorial_latest(root, post_id, editorial_with_media)
     # O post saiu do estado de rework: limpa os marcadores para o queue nao
     # continuar listando blocked/uncertain (senao o monitor acordaria o agente
     # em loop para "corrigir" um post ja corrigido).
@@ -4318,6 +4361,9 @@ def _execute_media_plan(
                 pair: tuple[int, dict[str, Any]], *, recovery: bool = False,
             ) -> tuple[int, dict[str, Any]]:
                 position, item = pair
+                budget = current_apply_budget.get()
+                if budget is not None and time.monotonic() >= budget.media_deadline():
+                    raise ApplyDeferred("media_candidate")
                 from .media.text import credit_text_with_source_site
 
                 # The article page, if verified, is the source of this candidate.
@@ -4359,13 +4405,19 @@ def _execute_media_plan(
                 download_url = (
                     attachment.get("source_url") if attachment is not None else item["direct_image_url"]
                 )
+                download_deadline = budget.media_deadline() if budget is not None else None
+                if recovery and fallback_vision_deadline is not None:
+                    download_deadline = (min(download_deadline, fallback_vision_deadline)
+                                         if download_deadline is not None else fallback_vision_deadline)
+                if budget is not None and download_deadline is not None and time.monotonic() >= download_deadline:
+                    raise ApplyDeferred("media_download")
                 try:
                     source = download_image(
                         str(download_url),
                         tmp / f"source_{position}{suffix}",
-                        max_attempts=1 if recovery else config.max_source_retries + 1,
-                        **({"timeout": max(0.1, min(config.http_timeout, fallback_vision_deadline - time.monotonic()))}
-                           if recovery and fallback_vision_deadline is not None else {}),
+                        max_attempts=1 if recovery or budget is not None else config.max_source_retries + 1,
+                        **({"timeout": max(0.1, min(config.http_timeout, download_deadline - time.monotonic()))}
+                           if download_deadline is not None else {}),
                         url_policy="enforce" if needs_pixels else config.remote_url_policy,
                         audit=lambda finding: append_telemetry(
                             root, "remote_url_audit", url_domain=diagnostic_url_domain(finding.url), reason=finding.reason
@@ -4948,6 +5000,8 @@ def _execute_media_plan(
                         "paragraph_index": item["paragraph_index"], "status": "deferred",
                         "reason_code": "vision_budget_exhausted", "detail": "janela complementar de mídia encerrada",
                     }
+                if budget is not None:
+                    budget.require("inline_upload", requests=2)
                 token = before_upload(accepted_result) if before_upload is not None else None
                 try:
                     media = upload_image(client, webp, {**evidence, "_v1_upload_token": token} if token else evidence)
@@ -5035,6 +5089,8 @@ def _execute_media_plan(
                 try:
                     _, result = _process_item(pair)
                     processed.append((position, _record_decision(position, item, result)))
+                except ApplyDeferred:
+                    raise
                 except Exception as exc:  # noqa: BLE001 - report one failed item
                     if (on_accepted is not None and position in confirmed_uploads) or (
                         v1_visual_fallback and config.media_source_policy == "credit_only"
@@ -5142,6 +5198,8 @@ def _execute_media_plan(
                     _funnel("fallback", "attempted", fallback_item, position)
                     try:
                         _, fallback_result = _process_item((position, fallback_item), recovery=recovery)
+                    except ApplyDeferred:
+                        raise
                     except Exception as exc:  # noqa: BLE001 - candidate-scoped fallback
                         if (on_accepted is not None and position in confirmed_uploads) or (
                             v1_visual_fallback and config.media_source_policy == "credit_only"
@@ -5462,11 +5520,15 @@ def _normalize_existing_featured(
         caption = "Crédito: Imagem ilustrativa."
     with tempfile.TemporaryDirectory(prefix="unicornio-featured-") as directory:
         tmp = Path(directory)
+        budget = current_apply_budget.get()
+        if budget is not None:
+            budget.require("featured_download", requests=2)
         try:
             source = download_image(
                 source_url,
                 tmp / "featured_source.jpg",
-                max_attempts=config.max_source_retries + 1,
+                max_attempts=1 if budget is not None else config.max_source_retries + 1,
+                **({"timeout": config.http_timeout} if budget is not None else {}),
                 url_policy="enforce" if approved_sha or original_only else config.remote_url_policy,
                 audit=(
                     lambda finding: append_telemetry(
@@ -5530,6 +5592,9 @@ def _normalize_existing_featured(
         if webp == source:
             destination.write_bytes(source.read_bytes())
             webp = destination
+        budget = current_apply_budget.get()
+        if budget is not None:
+            budget.require("featured_upload", requests=2)
         token = progress.begin(retained_row) if retained_row and progress else None
         try:
             new_media = client.upload_media(

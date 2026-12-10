@@ -70,3 +70,11 @@ O cenário de mídia exercita os componentes reais de extração técnica da ori
 ### Retry V1 após validação de mídia
 
 Para um artigo comum com imagens internas já verificadas, a rodada de apply pode usar a única busca complementar ainda não gasta se uma vaga planejada continuar vazia depois de validar as candidatas e as reservas. Essa busca tem até 15 segundos dentro do prazo de mídia restante e usa a mesma cota de Vision. Ela não reabre vagas com checagem inconclusiva ou estado de upload incerto, não substitui capas e não altera os critérios de READY. O cenário `v1_media_retry_after_validation` prova a passagem de 5/6 a 6/6 após detectar os mesmos pixels em uma nova URL, com exatamente um novo upload, leitura do manifesto e replay sem operações adicionais. O evento `media_post_validation_recovery` diferencia vagas faltantes de vagas que podem receber substituição.
+
+### Encerramento cooperativo do apply V1
+
+O cenário `v1_apply_time_deferral` injeta a pausa na fronteira de upload,
+com WordPress REST real. O primeiro post mantém o anexo já confirmado e o
+lock é liberado pela própria tentativa. O segundo chega a READY. O retry
+usa o anexo retido, confirma seu manifesto e não reaplica o irmão já pronto.
+A injeção é determinística; não é uma medição do desempenho em produção.

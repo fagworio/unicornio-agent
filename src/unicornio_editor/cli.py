@@ -20,6 +20,7 @@ from typing import Any
 from urllib.parse import urlparse
 from zoneinfo import ZoneInfo
 
+from .apply_budget import ApplyBudget, ApplyDeferred, current_apply_budget
 from .backup import SnapshotStore
 from .ai_provider import hermes_command_available
 from .batch import (
@@ -1415,6 +1416,7 @@ def _apply_editorial_batch(
     dry_run: bool = False,
     compact: bool = True,
     cycle_invocation: str | None = None,
+    apply_deadline: float | None = None,
 ) -> dict[str, Any]:
     """Apply a validated batch one post at a time.
 
@@ -1466,6 +1468,16 @@ def _apply_editorial_batch(
     try:
         for index, item in enumerate(batch["items"]):
             post_id = int(item["post_id"])
+            if apply_deadline is not None:
+                budget = ApplyBudget(apply_deadline, config.http_timeout, index + 1 < len(batch["items"]))
+                try:
+                    budget.require("start_post", requests=2)
+                except ApplyDeferred:
+                    stopped = "deadline_reached"
+                    remaining = [int(row["post_id"]) for row in batch["items"][index:]]
+                    break
+            else:
+                budget = None
             if epoch.is_protected(post_id):
                 outcomes.append({
                     "post_id": post_id, "status": "quarantined", "error_code": "epoch_protected_transaction",
@@ -1846,26 +1858,30 @@ def _apply_editorial_batch(
             result = None
             try:
                 headline_signature = _prepared_headline_signature(root, batch_id, post_id, item["editorial"])
-                result = apply_editorial(
-                    client,
-                    config,
-                    root,
-                    post_id,
-                    item["editorial"],
-                    media_fallback_candidates=item.get("media_fallback_candidates"),
-                    **({"post_validation_media_query": item["post_validation_media_query"]}
-                       if item.get("post_validation_media_query") else {}),
-                    on_work_started=on_work_started if not dry_run else None,
-                    **({"headline_source_signature": headline_signature} if headline_signature else {}),
-                    **(
-                        {"media_layout_source_signature": item["media_layout_source_signature"]}
-                        if item.get("media_layout_source_signature") else {}
-                    ),
-                    **(
-                        {"cover_repair_source_signature": item["cover_repair_source_signature"]}
-                        if item.get("cover_repair_source_signature") else {}
-                    ),
-                )
+                budget_token = current_apply_budget.set(budget)
+                try:
+                    result = apply_editorial(
+                        client,
+                        config,
+                        root,
+                        post_id,
+                        item["editorial"],
+                        media_fallback_candidates=item.get("media_fallback_candidates"),
+                        **({"post_validation_media_query": item["post_validation_media_query"]}
+                           if item.get("post_validation_media_query") else {}),
+                        on_work_started=on_work_started if not dry_run else None,
+                        **({"headline_source_signature": headline_signature} if headline_signature else {}),
+                        **(
+                            {"media_layout_source_signature": item["media_layout_source_signature"]}
+                            if item.get("media_layout_source_signature") else {}
+                        ),
+                        **(
+                            {"cover_repair_source_signature": item["cover_repair_source_signature"]}
+                            if item.get("cover_repair_source_signature") else {}
+                        ),
+                    )
+                finally:
+                    current_apply_budget.reset(budget_token)
                 audit = root / "backups" / str(post_id) / "apply.latest.json"
                 _write_audit(audit, {
                     **result, "batch_id": batch_id,
@@ -1903,6 +1919,24 @@ def _apply_editorial_batch(
                 stopped = exc.error_code
                 remaining = [int(row["post_id"]) for row in batch["items"][index + 1:]]
                 break
+            except ApplyDeferred as exc:
+                # Only raised before a new phase. Media uploads that already
+                # completed keep their existing per-attachment checkpoints.
+                outcome = {
+                    "post_id": post_id, "status": "deferred",
+                    "error_code": "apply_time_deferred", "phase": exc.phase,
+                    "retryable": True, "wordpress_changed": None if work_started else False,
+                }
+                if attempt_path is not None:
+                    _write_audit(attempt_path, {
+                        **outcome, "batch_id": batch_id, "status": "returned",
+                        "result_status": "deferred", "cycle_invocation_id": cycle_invocation,
+                        "duration_ms": round((time.monotonic() - attempt_started_at) * 1000),
+                    })
+                _write_audit(root / "backups" / str(post_id) / "apply.latest.json", {
+                    **outcome, "batch_id": batch_id,
+                })
+                outcomes.append(outcome)
             except V1PartialResumeError as exc:
                 outcomes.append({
                     "post_id": post_id, "status": "preflight_blocked",
@@ -4356,6 +4390,7 @@ def _enriquecer_candidatos(
 
 
 _APPLY_INVOCATION_ENV = "UNICORNIO_V1_APPLY_INVOCATION"
+_APPLY_DEADLINE_ENV = "UNICORNIO_V1_APPLY_DEADLINE"
 
 
 def _mark_apply_attempts_interrupted(root: Path, batch_file: Path, invocation: str) -> list[int]:
@@ -4395,7 +4430,10 @@ def _supervise_apply_batch(args: argparse.Namespace) -> int:
         command.append("--compact")
     if args.dry_run:
         command.append("--dry-run")
-    env = {**os.environ, _APPLY_INVOCATION_ENV: invocation}
+    env = {
+        **os.environ, _APPLY_INVOCATION_ENV: invocation,
+        _APPLY_DEADLINE_ENV: str(time.monotonic() + args.deadline_seconds),
+    }
     with subprocess.Popen(command, env=env, start_new_session=True) as child:
         try:
             result = child.wait(timeout=args.deadline_seconds)
@@ -4437,6 +4475,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         else None
     )
     inherited_invocation = os.environ.pop(_APPLY_INVOCATION_ENV, None)
+    inherited_deadline = os.environ.pop(_APPLY_DEADLINE_ENV, "")
+    apply_deadline = None
+    if args.command == "apply-batch" and inherited_invocation and re.fullmatch(r"[0-9a-f]{32}", inherited_invocation):
+        if re.fullmatch(r"[0-9]+(?:\.[0-9]+)?", inherited_deadline):
+            apply_deadline = float(inherited_deadline)
     if args.command == "apply-batch" and inherited_invocation:
         cycle_attempt = inherited_invocation if re.fullmatch(r"[0-9a-f]{32}", inherited_invocation) else None
     else:
@@ -5227,6 +5270,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 dry_run=bool(args.dry_run),
                 compact=bool(args.compact),
                 cycle_invocation=cycle_attempt,
+                apply_deadline=apply_deadline,
             )
             if media_assembly is not None:
                 result["media_plan_assembly"] = media_assembly

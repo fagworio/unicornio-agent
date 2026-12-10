@@ -362,3 +362,18 @@ def test_supervised_apply_child_records_its_own_result_without_new_stage(cycle, 
     assert stage["batch_id"] == "bad-batch"
     assert stage["state"] == "failed"
     assert stage["command_failure"]["exit_code"] == 2
+
+
+def test_cooperative_deferral_is_not_ready_or_a_killed_command(cycle):
+    root, event, read = cycle
+    event("cards", {"cards": [{"id": 1}, {"id": 2}]})
+    event("apply-batch", {"posts": [
+        {"post_id": 1, "status": "deferred", "error_code": "apply_time_deferred"},
+        {"post_id": 2, "status": "ready"},
+    ]})
+    saved = read()
+    assert saved["ready_post_ids"] == [2]
+    assert saved["deferred_post_ids"] == [1]
+    assert saved["remaining_post_ids"] == [1]
+    assert saved["unreconciled_commands"] == []
+    assert saved["stages"][-1]["post_results"][0]["reason_category"] == "time_budget"

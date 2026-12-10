@@ -30,6 +30,7 @@ MU_PLUGINS = (
     FAULT_PLUGIN,
 )
 SCENARIOS = (
+    "test_v1_apply_time_deferral_keeps_uploaded_asset_and_advances_sibling",
     "test_v1_published_coverage_defers_only_same_event",
     "test_pending_transitions_to_awaiting_human_with_rest_readback",
     "test_existing_awaiting_human_without_changes_avoids_post",
@@ -66,6 +67,7 @@ SCENARIOS = (
     "test_v1_fresh_media_recovers_after_visual_rejection",
 )
 SCENARIO_OPERATIONS = {
+    "v1_apply_time_deferral_keeps_uploaded_asset_and_advances_sibling": ["v1_apply_time_deferral"],
     "v1_published_coverage_defers_only_same_event": ["v1_published_coverage"],
     "v1_fresh_media_recovers_after_visual_rejection": ["v1_fresh_media_recovery"],
     "v1_cover_duplicate_repair_fills_one_slot_and_preserves_sibling": ["v1_cover_repeat_repair"],
@@ -110,6 +112,8 @@ SCENARIO_OPERATIONS = {
     ],
 }
 POST_FIXTURES = {
+    "v1_time_deferred_first": ("pending", False),
+    "v1_time_deferred_sibling": ("pending", False),
     "v1_published_coverage_existing": ("publish", False),
     "v1_published_coverage_repeat": ("pending", False),
     "v1_published_coverage_new": ("pending", False),
