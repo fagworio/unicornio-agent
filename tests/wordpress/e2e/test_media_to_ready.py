@@ -3280,12 +3280,40 @@ def test_v1_apply_time_deferral_keeps_uploaded_asset_and_advances_sibling(wordpr
         assert case.client.get_post(sibling_id)["meta"]["_hermes_state"] == "ready"
 
         monkeypatch.setattr(ApplyBudget, "require", require)
-        monkeypatch.setenv("HERMES_SESSION_ID", batch_id + "-retry")
-        retry = _apply_editorial_batch(
-            case.client, config, case.root, load_batch(), compact=False, apply_deadline=time.monotonic() + 180,
+        retry_id = batch_id + "-retry"
+        monkeypatch.setenv("HERMES_SESSION_ID", retry_id)
+        prepared_retry = prepare_batch(case.client, config, case.root, [first_id], batch_id=retry_id)
+        assert prepared_retry["prepared"] == 1, prepared_retry
+        retry_generated = {"batch_id": retry_id, "results": [
+            {"post_id": first_id, "status": "ok", "editorial": editorial},
+        ]}
+        retry_input = build_media_resolve_batch_input(retry_generated, case.root)
+        retry_request, = load_media_resolve_batch(retry_input["path"])["posts"]
+        assert retry_request["needed"] == 2, retry_request
+        assert retained["media_id"] in retry_request["existing_media_ids"]
+        remaining = [row for row in candidates if row["direct_image_url"] != retained["direct_image_url"]]
+        retry_manifest = Path(retry_input["path"]).with_name("media.manifest.json")
+        retry_manifest.write_text(json.dumps({"batch_id": retry_id, "posts": [{
+            **retry_request, "candidates": [{**row, "verdict": "deterministic_match"} for row in remaining],
+        }]}))
+        retry_output = retry_manifest.with_name("editorial.output.json")
+        retry_output.write_text(json.dumps(retry_generated))
+        retry_batch = resolve_batch_editorial_defaults(
+            case.client, load_editorial_batch(retry_output), root=case.root, config=config,
         )
-        assert [item["status"] for item in retry["posts"]] == ["ready", "noop"], retry
+        retry_batch, assembled = merge_media_manifest_into_editorial(retry_batch, retry_manifest)
+        assert assembled["assembled"] == 1, json.dumps(assembled, ensure_ascii=False)
+        retry = _apply_editorial_batch(
+            case.client, config, case.root, retry_batch, compact=False, apply_deadline=time.monotonic() + 180,
+        )
+        retry_result, = retry["posts"]
+        assert retry_result["status"] == "ready", json.dumps(retry_result, ensure_ascii=False, default=str)[:3000]
         assert len(uploads) == 6  # Only the two assets not already verified.
+        replay = _apply_editorial_batch(
+            case.client, config, case.root, retry_batch, apply_deadline=time.monotonic() + 180,
+        )
+        assert replay["posts"][0]["status"] == "noop" and len(uploads) == 6
+        assert case.client.get_post(sibling_id)["meta"]["_hermes_state"] == "ready"
         completed = case.client.get_post(first_id)
         ready_manifest = parse_manifest(completed["meta"]["_hermes_ready_manifest"])
         assert manifest_matches(
