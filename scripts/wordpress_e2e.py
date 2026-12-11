@@ -137,6 +137,8 @@ POST_FIXTURES = {
     "v1_mixed_progress_sibling": ("pending", False),
     "v1_mixed_progress_four_first": ("pending", False),
     "v1_mixed_progress_four_sibling": ("pending", False),
+    "v1_text_rework_complete_media_first": ("pending", False),
+    "v1_text_rework_complete_media_sibling": ("pending", False),
     "pending_transition": ("pending", False),
     "noop": ("awaiting_human", True),
     "metadata_divergence": ("awaiting_human", False),
