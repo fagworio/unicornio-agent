@@ -56,6 +56,7 @@ SCENARIOS = (
     "test_v1_five_card_batch_lock_isolation_uses_real_wordpress_readbacks",
     "test_v1_mixed_rework_retains_three_attachments_and_sibling_reaches_ready",
     "test_v1_mixed_rework_retains_two_attachments_and_sibling_reaches_ready",
+    "test_v1_text_rework_with_complete_media_keeps_all_attachments",
     "test_v1_three_to_four_ready_then_reconciles_divergent_publish_readback",
     "test_v1_cover_duplicate_repair_fills_one_slot_and_preserves_sibling",
     "test_v1_normalizes_only_original_cover_and_reaches_ready",
