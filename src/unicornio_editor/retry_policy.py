@@ -420,6 +420,14 @@ def v1_deferral(
     return row if row and row.get("signature") == digest(post) else {}
 
 
+def previous_v1_deferral_reason(root: Path, post: dict[str, Any], *, signature: str) -> str:
+    """A diagnostic for this unchanged source, including after cooldown."""
+    recorded = _read_v1_defer(root, int(post["id"]))
+    if recorded.get("signature") != signature or recorded.get("modified_gmt") != post.get("modified_gmt"):
+        return ""
+    return str(recorded.get("reason_code") or "")
+
+
 def record_v1_deferral(
     root: Path, post: dict[str, Any], *, batch_id: str, signature: str, reason_code: str,
     delay_minutes: int, now: datetime | None = None, structure_signature: str | None = None,

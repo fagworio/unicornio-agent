@@ -1417,6 +1417,7 @@ def _apply_editorial_batch(
     compact: bool = True,
     cycle_invocation: str | None = None,
     apply_deadline: float | None = None,
+    receipt_apply_timings: dict[int, int] | None = None,
 ) -> dict[str, Any]:
     """Apply a validated batch one post at a time.
 
@@ -1648,6 +1649,8 @@ def _apply_editorial_batch(
                                         retry_lock.assert_owned()
                                         operational = item.get("failure_class") in {"timeout", "transport_error", "api_http_error"}
                                         reason_code = "editorial_provider_retry" if operational else "editorial_needs_retry"
+                                        if item.get("failure_class") == "editorial_text_preflight" and item.get("error_code"):
+                                            reason_code = item["error_code"]
                                         if (
                                             item.get("failure_class") == "duplicate_coverage_review"
                                             and eligibility.state == "new" and eligibility.attempts == 0
@@ -1980,6 +1983,8 @@ def _apply_editorial_batch(
                         }
                     )
             finally:
+                if receipt_apply_timings is not None:
+                    receipt_apply_timings[post_id] = round((time.monotonic() - attempt_started_at) * 1000)
                 if not dry_run and not work_started:
                     session_budget.release_reservation(
                         root, post_id, config, owner_id=owner_id
@@ -4487,6 +4492,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             cycle_root, args.command, input_post_ids=cycle_ids, input_path=cycle_input,
         )
 
+    cycle_budget_before = None
+    receipt_apply_timings: dict[int, int] = {}
+
     def cycle_result(
         result: dict | None = None, *, error_kind: str | None = None,
         failure_category: str | None = None, failure_code: str | None = None,
@@ -4501,6 +4509,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             failure_category=failure_category, failure_code=failure_code, http_status=http_status,
             exit_code=2 if error_kind else None,
             input_post_ids=cycle_ids, input_path=cycle_input,
+            budget_before=cycle_budget_before, apply_timings_ms=receipt_apply_timings,
             output_path=Path(output) if isinstance(output, (str, Path)) and output else None,
         )
         cycle_attempt = None
@@ -5112,6 +5121,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             # possivel o estado remaining_posts=1 + context_budget_exceeded=true
             # ainda devolver outro card, contrariando a propria documentacao.
             orcamento = session_budget.status(args.root, config)
+            cycle_budget_before = orcamento
             motivo = session_budget.stop_reason(args.root, config)
             per_page = config.max_posts_per_run if args.limit is None else int(args.limit)
             if orcamento["remaining_posts"] is not None:
@@ -5271,6 +5281,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 compact=bool(args.compact),
                 cycle_invocation=cycle_attempt,
                 apply_deadline=apply_deadline,
+                receipt_apply_timings=receipt_apply_timings if cycle_attempt else None,
             )
             if media_assembly is not None:
                 result["media_plan_assembly"] = media_assembly
@@ -6301,12 +6312,14 @@ def main(argv: Sequence[str] | None = None) -> int:
                     "reason": preflight_reason,
                     "action": "corrija o payload/status; nenhuma vaga da sessao foi consumida",
                 }
+                cycle_result(result)
                 _record_cmd_output(args, result)
                 print(json.dumps(result, ensure_ascii=False, indent=2))
                 return 0
             # Reserve capacity before entering the workflow; the callback commits
             # it only after the post lock and editorial validation both succeed.
             projection_before = session_budget.status(args.root, config)
+            cycle_budget_before = projection_before
             already_touched = int(args.post_id) in projection_before["posts_touched"]
             reason = session_budget.stop_reason(args.root, config)
             dry = bool(getattr(args, "dry_run", False))

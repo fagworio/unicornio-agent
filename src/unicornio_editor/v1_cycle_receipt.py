@@ -33,16 +33,20 @@ _REFUSED = {"lock_blocked", "quarantined", "not_eligible", "blocked", "preflight
 _DISPOSED = _APPLIED | _REFUSED | {"noop", "needs_retry"}
 _STATUSES = _DISPOSED | {
     "prepared", "ok", "preflight_error", "budget_blocked", "integrity_blocked", "dry_run", "error", "deferred",
+    "reservation_blocked", "session_budget_exhausted", "discovery_reported",
 }
 _POST_REASON_GROUPS = {
     "editorial_structure": {
         "insufficient_paragraph_slots", "insufficient_substantive_paragraphs",
         "multi_game_media_targets_unbound", "multi_game_media_slots_unavailable",
-        "list_media_items_mismatch", "editorial_layout_retry",
+        "list_media_items_mismatch", "list_media_target_limit", "editorial_layout_retry",
         "editorial_layout_deferred", "layout_retry_deferred", "layout_deferred",
     },
     "editorial_content": {
         "editorial_needs_retry", "editorial_defaults_invalid", "html_cleanup_failed",
+        "editorial_text_preflight_focus_keyword_mismatch", "editorial_text_preflight_editorial_dash",
+        "editorial_text_preflight_generic_editorial_phrase", "editorial_text_preflight_descriptive_headings_missing",
+        "editorial_text_preflight_list_text_structure_invalid", "list_text_structure_invalid",
     },
     "media": {"retained_media_input_invalid"},
     "protection": {
@@ -71,6 +75,30 @@ _COMMAND_CODES = {
     "rate_limited", "batch_output_invalid", "batch_output_conflict", "configuration_error",
     "api_http_error", "timeout", "network_error", "editorial_schema_invalid",
 }
+
+
+_APPLY_PHASES = {
+    "post_read", "editorial_preflight", "media_preflight", "media_candidate",
+    "media_download", "inline_upload", "featured_and_composition",
+    "featured_download", "featured_vision", "featured_upload",
+    "legacy_inline_normalization", "checklist", "checklist_commit",
+    "ready_commit", "resume_ready_commit",
+}
+_CHECKLIST_FAILURES = {
+    "qualidade_texto", "estrutura_lista", "html_semantics", "imagens_no_corpo",
+    "imagens_webp", "imagens_visao", "destaque_1280x720", "destaque_relevancia", "destaque_formato",
+    "featured_inline_position",
+}
+_BUDGET_COUNTS = (
+    "remaining_posts", "max_posts_touched", "posts_touched_count", "posts_reserved_capacity_count",
+    "target_ready", "ready", "context_bytes_used", "context_bytes_budget",
+)
+_SELECTION_COUNTS = (
+    "cards_selection_elapsed_ms", "cards_selection_filter_elapsed_ms",
+    "cards_selection_pages_scanned", "cards_selection_candidates",
+    "cards_selection_details_fetched", "cards_selection_featured_lookups",
+)
+_CARD_STATES = {"new", "blocked", "partial", "uncertain", "awaiting_human", "ready"}
 
 
 def _now() -> str:
@@ -133,7 +161,60 @@ def _post_ids(value) -> list[int]:
     return _ids(row.get("post_id", row.get("id")) for row in _rows(value))
 
 
-def _outcomes(value) -> list[dict]:
+def _as_timestamp(value) -> datetime | None:
+    if not isinstance(value, str) or not 10 <= len(value) <= 40:
+        return None
+    try:
+        parsed = datetime.fromisoformat(value)
+        return parsed if parsed.tzinfo is not None else None
+    except ValueError:
+        return None
+
+
+def _event_duration(event: dict) -> None:
+    started, ended = (_as_timestamp(event.get(key)) for key in ("started_at", "ended_at"))
+    if started is not None and ended is not None and ended >= started:
+        event["command_duration_ms"] = round((ended - started).total_seconds() * 1000)
+
+
+def _counts(source, keys) -> dict:
+    if not isinstance(source, dict):
+        return {}
+    return {key: source[key] for key in keys if type(source.get(key)) is int and 0 <= source[key] <= 2**53}
+
+
+def _budget_snapshot(session) -> dict:
+    snapshot = _counts(session, _BUDGET_COUNTS)
+    if not isinstance(session, dict):
+        return snapshot
+    if "remaining_posts" in session and session["remaining_posts"] is None:
+        snapshot["remaining_posts"] = None
+    if type(session.get("context_budget_exceeded")) is bool:
+        snapshot["context_budget_exceeded"] = session["context_budget_exceeded"]
+    used, cap = snapshot.get("context_bytes_used"), snapshot.get("context_bytes_budget")
+    if used is not None and cap:
+        snapshot["remaining_context_bytes"] = max(0, cap - used)
+    return snapshot
+
+
+def _retry_data(row: dict) -> dict:
+    # Dates, modes and counts only. Never copy a provider reason or post text.
+    retry = _counts(row, ("attempts", "processing_passes", "no_progress_attempts"))
+    for key in ("not_before", "next_retry_at"):
+        if (present := _as_timestamp(row.get(key))) is not None:
+            retry[key] = present.isoformat()
+    mode = row.get("retry_mode")
+    if isinstance(mode, str) and mode in {"featured_only", "uncertain_second_pass"}:
+        retry["mode"] = mode
+    editorial_mode = row.get("editorial_mode")
+    if isinstance(editorial_mode, str) and editorial_mode in {"verified_media_resume", "standard"}:
+        retry["editorial_mode"] = editorial_mode
+    if type(row.get("retryable")) is bool:
+        retry["retryable"] = row["retryable"]
+    return retry
+
+
+def _outcomes(value, timings: dict[int, int] | None = None) -> list[dict]:
     result = []
     for row in _rows(value):
         pk = row.get("post_id", row.get("id"))
@@ -148,8 +229,58 @@ def _outcomes(value) -> list[dict]:
             item["reason_category"] = _POST_REASONS[code]
         if status == "deferred" or any(isinstance(row.get(k), str) and row[k] for k in ("not_before", "next_retry_at")):
             item["deferred"] = True
+        if retry := _retry_data(row):
+            item["retry"] = retry
+        phase = row.get("phase")
+        if code == "apply_time_deferred" and isinstance(phase, str) and phase in _APPLY_PHASES:
+            item["deferred_phase"] = phase
+        duration = (timings or {}).get(pk)
+        if type(duration) is int and 0 <= duration <= 2**53:
+            item["apply_duration_ms"] = duration
+        missing = _counts(row.get("images"), ("required", "valid", "missing"))
+        if missing:
+            item["images"] = missing
+        failed = [item.get("name") for item in _rows(row.get("failed"))]
+        if isinstance(checklist := row.get("checklist"), dict):
+            failed.extend(
+                item.get("name") for item in _rows(checklist.get("items"))
+                if item.get("status") in ("fail", "error")
+            )
+        failed.extend(row["blocked_reasons"][:_MAX_ROWS] if isinstance(row.get("blocked_reasons"), list) else [])
+        failed = sorted({name for name in failed if isinstance(name, str) and name in _CHECKLIST_FAILURES})
+        if failed:
+            item["failed_checks"] = failed
         result.append(item)
     return result
+
+
+def _media_outcomes(result: dict) -> list[dict]:
+    # The media command reports discoveries, not accepted/uploaded images.
+    discovered = [
+        {"post_id": row.get("post_id"), "status": "discovery_reported"}
+        for row in _rows(result.get("posts"))
+    ]
+    rejected = [
+        {"post_id": row.get("post_id"), "status": "preflight_blocked", "error_code": row.get("error_code")}
+        for row in _rows(result.get("rejected_posts"))
+    ]
+    return _outcomes(discovered + rejected)
+
+
+def _selection_rows(value) -> list[dict]:
+    rows = []
+    for card in _rows(value):
+        pk = card.get("id", card.get("post_id"))
+        if type(pk) is not int or pk <= 0:
+            continue
+        entry = {"post_id": pk, "status": "selected"}
+        state = card.get("state")
+        if isinstance(state, str) and state in _CARD_STATES:
+            entry["queue_state"] = state
+        if retry := _retry_data(card):
+            entry["retry"] = retry
+        rows.append(entry)
+    return rows
 
 
 def _artifact_payload(root: Path, path) -> dict:
@@ -185,11 +316,13 @@ def _summary(receipt: dict) -> None:
     )}
     handled, revisions = set(), set()
     running = []
+    progress = {}
     for event in receipt["stages"]:
         stage = event["stage"]
         inputs = set(event["input_post_ids"])
         rows = event.get("post_results", [])
         sets["remaining"].update(inputs - handled)
+        _observe_post_progress(event, progress)
         revisions.add(event.get("checkout_source_sha"))
         if event["state"] in {"started", "interrupted"}:
             running.append(event["command"])
@@ -224,10 +357,45 @@ def _summary(receipt: dict) -> None:
             sets["remaining"].update(event.get("remaining_post_ids", []))
     receipt.update({f"{name}_post_ids": _ids(values) for name, values in sets.items()})
     receipt["unreconciled_commands"] = running
+    receipt["post_progress"] = [progress[pid] for pid in _ids(progress)]
+    receipt["post_progress_limit_reached"] = len(progress) > _MAX_ROWS
     receipt["id_limit_reached"] = any(len(values) > _MAX_ROWS for values in sets.values())
     known = sorted(revision for revision in revisions if revision)
     receipt["checkout_source_revisions"] = known
     receipt["single_checkout_source_sha"] = known[0] if len(known) == 1 and None not in revisions else None
+
+
+def _observe_post_progress(event: dict, progress: dict) -> None:
+    """Project latest evidence by ID/stage; full invocations remain in stages."""
+    stage = event["stage"]
+    rows = {row["post_id"]: row for row in event.get("post_results", [])}
+    states = {pk: "no_post_result" for pk in event["input_post_ids"]}
+    if event["state"] in {"started", "interrupted", "failed"}:
+        states = dict.fromkeys(states, event["state"])
+    states.update({pk: row["status"] for pk, row in rows.items()})
+    if stage == "selection":
+        states.update(dict.fromkeys(event.get("selected_post_ids", []), "selected"))
+    if stage == "generation":
+        states.update(dict.fromkeys(event.get("generated_post_ids", []), "generated"))
+    if stage == "apply":
+        for pk in event.get("unresolved_post_ids", []):
+            states[pk] = "reconciliation_required"
+        for pk in event.get("remaining_post_ids", []):
+            states.setdefault(pk, "not_processed")
+            if states[pk] == "no_post_result":
+                states[pk] = "not_processed"
+    for pk, status in states.items():
+        post = progress.setdefault(pk, {"post_id": pk, "stages": {}})
+        observed = {
+            "invocation_id": event["invocation_id"], "status": status,
+            **{key: value for key, value in rows.get(pk, {}).items() if key not in {"post_id", "status"}},
+        }
+        # A missing result does not disprove an earlier successful attempt;
+        # it records only what this invocation did (or did not) report.
+        post["stages"][stage] = observed
+        post["latest_stage"] = stage
+        if stage == "apply" and observed.get("reason_code") == "apply_time_deferred":
+            post["apply_time_deferred_count"] = post.get("apply_time_deferred_count", 0) + 1
 
 
 def _update(root: Path, run_id: str, change) -> dict | None:
@@ -313,12 +481,17 @@ def record_v1_cycle_stage(
     generated_post_ids: Iterable[int] = (), output_path: str | Path | None = None, error_kind: str | None = None,
     failure_category: str | None = None, failure_code: str | None = None,
     http_status: int | None = None, exit_code: int | None = None,
+    budget_before: dict | None = None, apply_timings_ms: dict[int, int] | None = None,
 ) -> None:
     if command not in _STAGES or not invocation or not (run_id := _run_id()):
         return
     result = result if isinstance(result, dict) else {}
     error_kind = error_kind if error_kind in _ERRORS else None
     patch = {"state": "failed" if error_kind else "returned", "ended_at": _now()}
+    if budget := _budget_snapshot(budget_before):
+        patch["budget_before"] = budget
+    if budget := _budget_snapshot(result.get("session")):
+        patch["budget_after"] = budget
     if error_kind:
         patch["error_kind"] = error_kind
         failure = {}
@@ -351,6 +524,9 @@ def record_v1_cycle_stage(
         patch["command_stop_kind"] = signal
     if command == "cards":
         patch["selected_post_ids"] = _post_ids(result.get("cards"))
+        patch["post_results"] = _selection_rows(result.get("cards"))
+        if counts := _counts(result, _SELECTION_COUNTS):
+            patch["selection_measures"] = counts
         complete = result.get("pending_scan_complete")
         patch["pending_scan_complete"] = complete if type(complete) is bool else None
     elif command == "prepare-batch":
@@ -365,17 +541,23 @@ def record_v1_cycle_stage(
         if isinstance(media, dict):
             patch["media_planned_post_ids"] = _post_ids(media.get("posts"))
     elif command == "media-resolve-batch":
-        patch["post_results"] = _outcomes(result.get("posts"))
+        patch["post_results"] = _media_outcomes(result)
     else:
-        patch["post_results"] = _outcomes(result.get("posts") if command == "apply-batch" else [result])
+        patch["post_results"] = _outcomes(
+            result.get("posts") if command == "apply-batch" else [result], apply_timings_ms,
+        )
         remainder = result.get("remaining_post_ids")
         patch["remaining_post_ids"] = _ids(remainder) if isinstance(remainder, list) else []
+        unresolved = result.get("unresolved_post_ids")
+        if isinstance(unresolved, list) and result.get("stopped") == "apply_batch_requires_reconciliation":
+            patch["unresolved_post_ids"] = _ids(unresolved)
     inputs = _ids([*(input_post_ids or ()), *_post_ids(_artifact(root, input_path, "posts", "results", "items"))])
 
     def record(receipt):
         for stage in reversed(receipt["stages"]):
             if stage.get("invocation_id") == invocation and stage.get("state") == "started":
                 stage.update(patch)
+                _event_duration(stage)
                 stage["input_post_ids"] = _ids([*stage["input_post_ids"], *inputs])
                 return True
         return False
@@ -400,6 +582,7 @@ def interrupt_v1_apply(root: Path, invocation: str | None, deadline_seconds: int
                     interruption={"exit_code": 124, "deadline_seconds": deadline_seconds,
                                   "effects_unknown": True},
                 )
+                _event_duration(stage)
                 return True
         return False
 
@@ -439,6 +622,23 @@ def finish_v1_cycle(root: Path, reason: str) -> dict:
                     "stage": last["stage"], "invocation_id": last["invocation_id"],
                     **last.get("command_failure", {}),
                 }
+            terminal["diagnostic"] = diagnostic
+        if actual in {"budget_exhausted", "deadline_reached", "provider_backoff"}:
+            last = receipt["stages"][-1]
+            expected = {"budget_exhausted": "budget", "deadline_reached": "timeout", "provider_backoff": "provider"}[actual]
+            diagnostic = {"evidence": "not_recorded"}
+            if last.get("command_stop_kind") == expected:
+                diagnostic = {
+                    "evidence": "supervisor_deadline" if last.get("interruption") else "last_command_signal",
+                    "invocation_id": last["invocation_id"], "command": last["command"],
+                    "stage": last["stage"], "signal": expected,
+                }
+                if expected == "budget":
+                    observed_budget = last.get("budget_before") or {}
+                    if observed_budget.get("context_budget_exceeded") is True:
+                        diagnostic["resource"] = "context_bytes"
+                    elif observed_budget.get("remaining_posts") == observed_budget.get("posts_reserved_capacity_count") == 0:
+                        diagnostic["resource"] = "posts_touched"
             terminal["diagnostic"] = diagnostic
         interrupted = [
             {"invocation_id": stage["invocation_id"],

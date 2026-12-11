@@ -357,8 +357,9 @@ def _is_v1_fresh_media_layout_source(post: dict[str, Any], root: Path, post_id: 
 class V1PartialResumeError(WorkflowError):
     """A retained inline attachment or its recorded layout cannot be reused safely."""
 
-    def __init__(self, code: str, *, post_id: int) -> None:
-        super().__init__(f"{code}: post {post_id}")
+    def __init__(self, code: str, *, post_id: int, changed_fields: tuple[str, ...] = ()) -> None:
+        detail = f" ({', '.join(changed_fields)})" if changed_fields else ""
+        super().__init__(f"{code}: post {post_id}{detail}")
         self.error_code = code
 
 
@@ -708,11 +709,17 @@ def bind_v1_media_progress_editorial(
 
 def guard_v1_partial_subject(progress: dict[str, Any], editorial: dict[str, Any]) -> None:
     subject = tuple(progress.get("subject") or ())
-    matches = bool(subject and subject[0] and subject == _v1_media_subject(editorial))
+    current = _v1_media_subject(editorial)
+    matches = bool(subject and subject[0] and subject == current)
     if not matches and progress.get("protect_partial_inline"):
         # Never replace a proven partial journal with an empty one just because
         # the newly resolved editorial identity would not accept its rows.
-        raise V1PartialResumeError("partial_resume_subject_changed", post_id=progress["post_id"])
+        fields = ("primary_subject", "subject_type")
+        changed = tuple(field for field, saved, proposed in zip(fields, subject, current) if saved != proposed)
+        raise V1PartialResumeError(
+            "partial_resume_subject_changed", post_id=progress["post_id"],
+            changed_fields=changed or ("subject_checkpoint",),
+        )
 
 
 def place_v1_retained_media(

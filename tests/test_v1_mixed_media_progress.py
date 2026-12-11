@@ -372,12 +372,15 @@ def partial_with_non_game_subject(case):
     client, config, root, post, editorial, staged, _ = case
     post["meta"].update(_hermes_state="partial", _hermes_media_required=6,
                         _hermes_media_completed=4, _hermes_media_missing=2)
-    body = "<p>Arcadia Prime apresenta o Festival Nebulosa neste fim de semana.</p>" + article()
+    body = (
+        "<p>Arcadia Prime apresenta o Festival Nebulosa neste fim de semana.</p>"
+        "<h2>Programação do Festival Nebulosa</h2>" + article()
+    )
     post["content"]["raw"] = body
     post["title"] = {"raw": "Arcadia Prime apresenta o Festival Nebulosa"}
     editorial = {
         **editorial, "cleaned_html": body, "game_name": None,
-        "seo": {**editorial["seo"], "focus_keyword": "Arcadia Prime"},
+        "seo": {**editorial["seo"], "title": post["title"]["raw"], "focus_keyword": "Arcadia Prime"},
     }
     progress = wf._V1MediaProgress(client, config, root, post, editorial, None)
     assert progress.record["subject"][0] == "arcadia prime"
@@ -443,6 +446,72 @@ def test_partial_subject_change_does_not_restart_search_or_overwrite_progress(pa
     assert client.updated == []
     assert (checkpoint.read_bytes(), draft.read_bytes()) == before
     assert post["meta"]["_hermes_media_completed"] == 4
+
+
+@pytest.mark.parametrize(("fault", "code"), [
+    ("wordpress", "retained_media_read_unavailable"),
+    ("asset", "partial_attachment_unverified"),
+])
+def test_partial_prepare_recovers_after_transient_retained_read_without_replacing_assets(
+    partial_with_non_game_subject, monkeypatch, fault, code,
+):
+    from unicornio_editor.batch import prepare_batch, resolve_batch_editorial_defaults
+
+    client, config, root, post, editorial = partial_with_non_game_subject
+    checkpoint = root / "backups/42/editorial.partial.json"
+    draft = checkpoint.with_name("editorial.draft.json")
+    saved = checkpoint.read_bytes(), draft.read_bytes()
+    original_read = client.get_media
+    original_download = wf.download_image
+
+    def read_media(media_id):
+        if fault == "wordpress" and media_id == 102:
+            raise WordPressError("temporary read failure", status_code=503)
+        return original_read(media_id)
+
+    def read_asset(url, path, **kwargs):
+        if fault == "asset" and url.endswith("/102.webp"):
+            raise wf.MediaDownloadError("temporary asset failure")
+        return original_download(url, path, **kwargs)
+
+    with monkeypatch.context() as temporary:
+        temporary.setattr(client, "get_media", read_media)
+        temporary.setattr(wf, "download_image", read_asset)
+        blocked = prepare_batch(client, config, root, [42], batch_id="resume-read-unavailable")
+        [item] = blocked["items"]
+        assert blocked["prepared"] == 0
+        assert item["error_code"] == code
+        assert json.loads(Path(blocked["editorial_input"]).read_text())["posts"] == []
+        with pytest.raises(wf.V1PartialResumeError, match=code):
+            wf.apply_editorial(client, config, root, 42, editorial)
+
+    assert not client.updated
+    assert json.loads((root / "work/locks/42.lock").read_text())["released"] is True
+    assert (checkpoint.read_bytes(), draft.read_bytes()) == saved
+
+    # The same canonical subject, with a harmless spelling representation,
+    # must still resume from the four previously accepted attachments.
+    recovered = prepare_batch(client, config, root, [42], batch_id="resume-read-restored")
+    [item] = recovered["items"]
+    assert item["editorial_mode"] == "verified_media_resume"
+    equivalent = {**editorial, "seo": {**editorial["seo"], "focus_keyword": "ARCADIA  PRIME"}}
+    outcome = {"post_id": 42, "status": "ok", "editorial": equivalent}
+    [request] = build_media_resolve_batch_input({
+        "batch_id": "resume-read-restored", "results": [outcome],
+    }, root)["posts"]
+    assert request["inline_deficit"] == 2
+    assert request["needed"] == 2 + int(request["featured_required"])
+    assert set(request["existing_media_ids"]) == {101, 102, 103, 104}
+    [assembled] = resolve_batch_editorial_defaults(
+        client, {"items": [outcome]}, root=root, config=config,
+    )["items"]
+    retained = assembled["partial_resume"]
+    assert {row["media_id"] for row in retained} == {101, 102, 103, 104}
+    assert {row["sha256"] for row in retained} == {
+        row["sha256"] for row in json.loads(saved[0])["v1_media_progress"]["rows"]
+    }
+    assert (checkpoint.read_bytes(), draft.read_bytes()) == saved
+    assert not client.updated
 
 
 def test_ordinary_retry_does_not_spend_a_slot_on_a_proven_cover_derivative(case):

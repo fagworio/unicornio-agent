@@ -226,6 +226,32 @@ def detect_list_format(title: str, html: str = "", categories: object = ()) -> i
     return max(numbered) if numbered else len(items)
 
 
+def validate_list_text_structure(html: str, items: list[ListItem]) -> None:
+    """Validate the list's text skeleton without requiring images yet."""
+    parser = _BlockParser()
+    parser.feed(html)
+    blocks = parser.blocks
+    numbers = [item.number for item in items if item.number is not None]
+    count = len(items)
+    expected = list(range(count, 0, -1)) if numbers and numbers[0] == count else list(range(1, count + 1))
+    if numbers and numbers != expected:
+        raise ListContentError("item numbering is incomplete, duplicated or out of order")
+    for item in items:
+        if not item.heading or len(item.heading) < 3 or (item.number is not None and ":" not in item.heading):
+            raise ListContentError(f"item {item.position} {item.tag.upper()} must identify the item and its description")
+        matches = [
+            i for i, (tag, value, _void) in enumerate(blocks)
+            if tag == item.tag and _heading_name(value, item) is not None
+        ]
+        if len(matches) != 1:
+            raise ListContentError(f"item {item.position} heading is missing or ambiguous")
+        index = matches[0] + 1
+        if index < len(blocks) and blocks[index][0] in {"figure", "img"}:
+            index += 1
+        if index >= len(blocks) or blocks[index][0] != "p" or not unescape(re.sub(r"<[^>]+>", " ", blocks[index][1])).strip():
+            raise ListContentError(f"item {item.position} requires its own description paragraph")
+
+
 def validate_list_content(title: str, html: str, categories: object = ()) -> dict[str, int | bool]:
     """Validate exact count and item-heading -> image -> description order."""
     promised = detect_list_format(title, html, categories)

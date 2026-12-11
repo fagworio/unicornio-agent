@@ -2259,10 +2259,19 @@ def test_v1_stale_partial_quota_recomputes_two_of_four_and_reaches_ready(wordpre
     )
 
 
+def test_v1_text_rework_with_complete_media_keeps_all_attachments(wordpress_e2e_case, monkeypatch):
+    scenario = "v1_text_rework_complete_media"
+    _v1_mixed_rework_resume(
+        wordpress_e2e_case, monkeypatch, fixture_prefix=scenario,
+        required=4, retained_inline=4, paragraphs=24, observation=scenario,
+        complete_text_rework=True,
+    )
+
+
 def _v1_mixed_rework_resume(
     case, monkeypatch, *, fixture_prefix, required, retained_inline, paragraphs, observation,
     cover_shadow=False, stale_partial_quota=False, padded_revised_seo=False, resume_identity=False,
-    supplemental_search=False, post_validation_search=False,
+    supplemental_search=False, post_validation_search=False, complete_text_rework=False,
 ):
     """Real WP writes and readback; local deterministic image and video evidence."""
     from dataclasses import replace
@@ -2307,6 +2316,11 @@ def _v1_mixed_rework_resume(
             "armadilhas, abrir caminhos alternativos e entender como os inimigos protegem cada passagem.</p>"
             for number in range(1, paragraphs + 1)
         )
+        if complete_text_rework:
+            first["cleaned_html"] = (
+                "<p>Vale ressaltar que Hollow Knight Silksong expande a exploração de Pharloom.</p>"
+                "<h2>Corredores de Pharloom</h2>" + first["cleaned_html"]
+            )
         from unicornio_editor.content_quality import minimum_image_count, word_count
 
         assert minimum_image_count(word_count(first["cleaned_html"])) == required
@@ -2362,7 +2376,7 @@ def _v1_mixed_rework_resume(
                 return {**checklist, "items": items}
             return checklist
 
-        if not genuine_media_partial:
+        if not genuine_media_partial and not complete_text_rework:
             monkeypatch.setattr(workflow, "run_pre_publish_checklist", first_pass_with_trailer_hold)
         first_result, sibling_result = batch(
             "mixed-first",
@@ -2375,6 +2389,11 @@ def _v1_mixed_rework_resume(
         )
         assert first_result["status"] == ("partial" if genuine_media_partial else "needs_rework"), first_result
         assert sibling_result["status"] == "ready", sibling_result
+        if complete_text_rework:
+            assert any(
+                row["name"] == "qualidade_texto" and row["status"] == "fail"
+                for row in first_result["checklist"]["items"]
+            ), first_result
         wp_first = case.client.get_post(first_id)
         assert wp_first["meta"]["_hermes_state"] == ("partial" if genuine_media_partial else "blocked")
         assert not list(iter_content_images(wp_first["content"]["raw"]))
@@ -2455,6 +2474,45 @@ def _v1_mixed_rework_resume(
             assert case.client.get_post(first_id)["meta"]["_hermes_media_completed"] == media_before
             assert len(uploads) == uploads_before
             revised = {**first, "cleaned_html": None, "seo": None}
+        if complete_text_rework:
+            from unicornio_editor.batch import prevalidate_batch_editorial_prose
+            from unicornio_editor.manifest import manifest_matches, parse_manifest
+
+            manifest_before = receipt_path.read_bytes()
+            blocked_generation = {"batch_id": "mixed-resume", "results": [{
+                "post_id": first_id, "status": "ok", "editorial": first,
+            }]}
+            prevalidate_batch_editorial_prose(blocked_generation, case.root)
+            assert blocked_generation["results"][0]["reason"].startswith(
+                "editorial_text_preflight:generic_editorial_phrase:"
+            )
+            assert receipt_path.read_bytes() == manifest_before
+            revised = {**first, "cleaned_html": first["cleaned_html"].replace(
+                "Vale ressaltar que Hollow Knight", "Hollow Knight", 1,
+            )}
+            generation = {"batch_id": "mixed-resume", "results": [{
+                "post_id": first_id, "status": "ok", "editorial": revised,
+            }]}
+            prevalidate_batch_editorial_prose(generation, case.root)
+            assert generation["results"][0]["status"] == "ok"
+            assert build_media_resolve_batch_input(generation, case.root)["status"] == "not_required"
+            second = batch("mixed-resume", (first_id, revised))[0]
+            assert second["status"] == "ready", second
+            final = case.client.get_post(first_id)
+            urls = [row["src"] for row in iter_content_images(final["content"]["raw"])]
+            assert len(urls) == len(set(urls)) == 4
+            assert all(row["media_url"] in urls for row in saved_rows if not row.get("featured"))
+            assert len(uploads) == uploads_before
+            assert {url: source_downloads.count(url) for url in old_downloads} == old_downloads
+            meta = final["meta"]
+            assert manifest_matches(final, parse_manifest(meta["_hermes_ready_manifest"]),
+                                    meta["_hermes_ready_hash"], policy_version=config.policy_version)
+            assert batch("mixed-resume", (first_id, revised))[0]["status"] == "noop"
+            case.observations.append({
+                "scenario": observation, "post_id": first_id, "retained": retained,
+                "first": first_result["status"], "inline_final": 4, "ready": True, "uploads_in_retry": 0,
+            })
+            return
         request = build_media_resolve_batch_input({
             "batch_id": "mixed-resume",
             "results": [{"post_id": first_id, "status": "ok", "editorial": revised}],
@@ -3280,6 +3338,33 @@ def test_v1_apply_time_deferral_keeps_uploaded_asset_and_advances_sibling(wordpr
         assert case.client.get_post(sibling_id)["meta"]["_hermes_state"] == "ready"
 
         monkeypatch.setattr(ApplyBudget, "require", require)
+        # Loss of a retained-attachment read between sessions is not proof
+        # of a new deficit. Keep the exact progress, and allow a later clean
+        # preparation to request only what actually remains.
+        from unicornio_editor.wordpress import WordPressError
+
+        checkpoint_bytes = checkpoint.read_bytes()
+        read_media = case.client.get_media
+
+        def transient_media_read(media_id, **kwargs):
+            if media_id == retained["media_id"]:
+                raise WordPressError("temporary retained-attachment read failure", status_code=503)
+            return read_media(media_id, **kwargs)
+
+        failed_id = batch_id + "-read-unavailable"
+        monkeypatch.setenv("HERMES_SESSION_ID", failed_id)
+        with monkeypatch.context() as transient:
+            transient.setattr(case.client, "get_media", transient_media_read)
+            interrupted_prepare = prepare_batch(case.client, config, case.root, [first_id], batch_id=failed_id)
+        assert interrupted_prepare["prepared"] == 0, interrupted_prepare
+        assert interrupted_prepare["items"][0]["error_code"] == "retained_media_read_unavailable"
+        assert json.loads(Path(interrupted_prepare["editorial_input"]).read_text())["posts"] == []
+        assert checkpoint.read_bytes() == checkpoint_bytes
+        assert len(uploads) == 4
+        unchanged = case.client.get_post(first_id)
+        assert _snapshot(unchanged) == _snapshot(after) and unchanged["meta"] == after["meta"]
+        assert json.loads((case.root / "work/locks" / f"{first_id}.lock").read_text())["released"] is True
+
         retry_id = batch_id + "-retry"
         monkeypatch.setenv("HERMES_SESSION_ID", retry_id)
         prepared_retry = prepare_batch(case.client, config, case.root, [first_id], batch_id=retry_id)

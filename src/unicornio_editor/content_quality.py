@@ -149,6 +149,44 @@ def validate_content_quality(
     return {"words": words, "passed": True}
 
 
+
+V1_TEXT_PREFLIGHT_MESSAGES = {
+    "focus_keyword_mismatch": "A palavra-chave não ocorre naturalmente no título e no texto.",
+    "editorial_dash": "Há travessão no texto editorial visível.",
+    "generic_editorial_phrase": "Há uma fórmula genérica no texto editorial.",
+    "descriptive_headings_missing": "O texto longo precisa de subtítulos descritivos sustentados pela fonte.",
+}
+V1_TEXT_PREFLIGHT_PREFIX = "editorial_text_preflight_"
+
+
+def v1_editorial_prose_issue(
+    html: str, *, title: str = "", focus_keyword: str = "",
+) -> tuple[str, str] | None:
+    """Conservative preflight for defects media enrichment cannot fix.
+
+    Ignore media and opaque blocks which may be removed during composition.
+    A missing keyword is diagnosed only when SEO was explicitly resolved.
+    The checklist remains authoritative for the composed WordPress body.
+    """
+    prose = re.sub(
+        r"<!--.*?-->|<(?P<opaque>figure|script|style|pre|code|textarea|iframe|figcaption)\b[^>]*>"
+        r".*?</(?P=opaque)\s*>", " ", html, flags=re.IGNORECASE | re.DOTALL,
+    )
+    visible = rendered_text(prose).casefold()
+    if focus_keyword.strip() and title.strip() and not keyword_occurs_naturally(focus_keyword, title, html):
+        return "focus_keyword_mismatch", V1_TEXT_PREFLIGHT_MESSAGES["focus_keyword_mismatch"]
+    # Bare URLs and tag attributes are not editorial prose. Only report
+    # literal dashes here, as the final validator owns entity handling.
+    without_urls = re.sub(r"https?://[^\s<>]+", " ", re.sub(r"<[^>]+>", " ", prose))
+    if re.search(r"[—–]", without_urls):
+        return "editorial_dash", V1_TEXT_PREFLIGHT_MESSAGES["editorial_dash"]
+    if any(phrase in visible for phrase in _AI_PATTERNS):
+        return "generic_editorial_phrase", V1_TEXT_PREFLIGHT_MESSAGES["generic_editorial_phrase"]
+    if word_count(prose) > 600 and not re.search(r"<h[2-4]\b", prose, re.IGNORECASE):
+        return "descriptive_headings_missing", V1_TEXT_PREFLIGHT_MESSAGES["descriptive_headings_missing"]
+    return None
+
+
 def validate_centered_images(html: str) -> None:
     images = re.findall(r"<figure\b[^>]*>.*?</figure>|<img\b[^>]*>", html, re.IGNORECASE | re.DOTALL)
     for image in images:

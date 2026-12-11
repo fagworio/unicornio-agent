@@ -32,6 +32,7 @@ from .batch import (
     duplicate_coverage_id,
     load_editorial_batch,
     normalize_batch_editorial_copy,
+    prevalidate_batch_editorial_prose,
     normalize_batch_featured_repeat,
     normalize_batch_game_headings,
     validate_batch_id,
@@ -239,6 +240,11 @@ incidental mentions, platform lists, nominees or background examples into game
 sections. If source-supported text is already in the right shape, keep it.
 In ordinary articles use substantive paragraphs and natural sentence breaks;
 do not add filler, blank paragraphs or invented detail to improve layout.
+If requirements.editorial_text_preflight identifies a defect in a retained draft,
+correct only the identified text or SEO issue using the supplied source. Preserve
+keep_game_name and the original subject; do not invent facts, change image IDs,
+or add/reorder media. If no defensible correction is possible, return needs_retry.
+
 If requirements.editorial_structure identifies a numbered-list mismatch,
 check the source and reconcile the headline count with the actual supported
 items, preserving their facts and grouping. Distinguish list items from
@@ -1093,6 +1099,7 @@ def generate_editorial_batch(
         normalize_batch_game_headings(normalized, operation_root, media_source_policy=media_source_policy)
         normalize_batch_editorial_copy(normalized, operation_root)
         normalize_batch_featured_repeat(normalized, operation_root)
+        prevalidate_batch_editorial_prose(normalized, operation_root)
     normalized["source_input_sha256"] = input_sha256
     output = _write_json(destination, normalized)
     _write_editorial_output_integrity(

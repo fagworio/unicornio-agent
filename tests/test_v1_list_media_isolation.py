@@ -178,3 +178,29 @@ def test_bad_prepared_context_is_still_fatal_even_beside_local_fault(tmp_path):
             "results": [result(1, _list_body(2), None), result(2, PARAGRAPH * 8, ALPHA)],
         }, tmp_path)
     assert not (directory / "media.input.json").exists()
+
+
+@pytest.mark.parametrize("fault", ["numbering", "missing_description", "heading_without_description"])
+def test_list_text_fault_blocks_before_media_without_rewriting(tmp_path, fault):
+    body = _list_body(3)
+    if fault == "numbering":
+        body = body.replace("2. Obra 2", "3. Obra 2")
+    elif fault == "missing_description":
+        body = body.replace(f"</h2>{PARAGRAPH}", "</h2>", 1)
+    else:
+        body = body.replace("Obra 1: detalhes", "Obra 1")
+    original = post(1, body)
+    original["title"] = {"raw": "Top 3 jogos para conhecer"}
+    client = Client([original, post(2, PARAGRAPH * 8)])
+    config = Config("wordpress", "http://wp.test", "/wp-json/wp/v2")
+    prepared = prepare_batch(client, config, tmp_path, [1, 2])
+    output = {"batch_id": prepared["batch_id"], "results": [
+        result(1, body, None), result(2, PARAGRAPH * 8, ALPHA),
+    ]}
+    before = json.dumps(output)
+    request = build_media_resolve_batch_input(output, tmp_path)
+    assert [row["post_id"] for row in request["posts"]] == [2]
+    assert [(row["post_id"], row["error_code"]) for row in request["blocked_posts"]] == [
+        (1, "list_text_structure_invalid")
+    ]
+    assert not client.posts[1].updated and json.dumps(output) == before

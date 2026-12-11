@@ -106,6 +106,7 @@ SCENARIO_OPERATIONS = {
         "started_media_registry_checkpoint_recovery",
     ],
     "v1_mixed_rework_retains_three_attachments_and_sibling_reaches_ready": ["v1_mixed_media_progress"],
+    "v1_text_rework_with_complete_media_keeps_all_attachments": ["v1_text_rework_complete_media"],
     "v1_mixed_rework_retains_two_attachments_and_sibling_reaches_ready": ["v1_mixed_media_progress_four"],
     "v1_five_card_batch_lock_isolation_uses_real_wordpress_readbacks": [
         "v1_five_card_queue",
