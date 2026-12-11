@@ -78,3 +78,12 @@ com WordPress REST real. O primeiro post mantém o anexo já confirmado e o
 lock é liberado pela própria tentativa. O segundo chega a READY. O retry
 usa o anexo retido, confirma seu manifesto e não reaplica o irmão já pronto.
 A injeção é determinística; não é uma medição do desempenho em produção.
+
+### Pré-validação textual e mídia já completa no V1
+
+O cenário `v1_text_rework_complete_media` representa uma tentativa antiga
+com quatro anexos confirmados e reprovação real em `qualidade_texto`. A
+pré-validação sinaliza a fórmula genérica antes de buscar mídia. Ao corrigir
+somente o texto e manter a identidade, um lote novo confirma o manifesto
+READY por REST, reutiliza as quatro URLs e não envia anexos outra vez.
+Reaplicar o mesmo lote é noop. O cenário não publica nem altera Publisher.

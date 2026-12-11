@@ -19,12 +19,15 @@ from typing import Any, Iterable
 
 from . import session_budget
 from .checklist import _canonical_image_url, v1_image_quota
-from .content_quality import normalize_editorial_dashes
+from .content_quality import (
+    V1_TEXT_PREFLIGHT_MESSAGES, V1_TEXT_PREFLIGHT_PREFIX,
+    normalize_editorial_dashes, v1_editorial_prose_issue,
+)
 from .eligibility import resolve_post_eligibility
 from .editorial_schema import EditorialValidationError
 from .retry_policy import (
     V1DeferralCorruptError, V1DeferralStorageError, record_v1_prepare_turn,
-    record_v1_prepared, v1_deferral, v1_lane,
+    previous_v1_deferral_reason, record_v1_prepared, v1_deferral, v1_lane,
 )
 from .html_cleaner import HtmlCleanupError, remove_empty_paragraphs
 from .language import detect_language, localization_required
@@ -42,7 +45,10 @@ from .media.inserter import (
     select_game_media_slots,
 )
 from .media.text import sanitize_title, split_game_names
-from .list_quality import ListItem, detect_list_format, extract_list_items, list_item_media_assets
+from .list_quality import (
+    ListContentError, ListItem, detect_list_format, extract_list_items,
+    list_item_media_assets, validate_list_text_structure,
+)
 from .state import STATE_PARTIAL, read_state, uncertain_second_pass_eligible
 from .pipeline_v2.epoch_protection import load_epoch_protection
 from .wordpress import WordPressError
@@ -65,6 +71,7 @@ from .workflow import (
     resolve_editorial_defaults,
     place_v1_retained_media,
     bind_v1_media_progress_editorial,
+    guard_v1_classic_partial_prose,
     guard_v1_partial_subject,
     _v1_original_cover_urls,
     verified_v1_media_progress,
@@ -81,6 +88,7 @@ _BATCH_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,95}$")
 _EDITORIAL_FAILURE_CLASSES = frozenset({
     "api_http_error", "rate_limited", "timeout", "transport_error", "invalid_response",
     "editorial_schema_invalid", "editorial_content_retry", "duplicate_coverage_review",
+    "editorial_text_preflight",
     "request_input_invalid", "configuration_error",
 })
 
@@ -242,11 +250,15 @@ def _bind_partial_editorial(
 ) -> None:
     proposed = editorial.get("cleaned_html")
     game_name = str(editorial.get("game_name") or "")
-    if (
-        (proposed is not None and proposed != resume["body"])
-        or game_name != resume["binding"]["game_name"]
-    ):
-        raise V1PartialResumeError("partial_resume_editorial_changed", post_id=post_id)
+    changed = (
+        *(("body",) if proposed is not None and proposed != resume["body"] else ()),
+        *(("game_name",) if game_name != resume["binding"]["game_name"] else ()),
+    )
+    if changed:
+        raise V1PartialResumeError(
+            "partial_resume_editorial_changed", post_id=post_id, changed_fields=changed,
+        )
+    guard_v1_classic_partial_prose(resume["body"], post_id)
     editorial["cleaned_html"] = resume["body"]
 
 
@@ -275,6 +287,13 @@ def _list_media_requirements(
             f"a lista requer {inline_target_count} alvos inline; o limite seguro é {MEDIA_BATCH_MAX_INLINE_TARGETS}",
             code="multi_game_media_slots_unavailable" if multi_game else "list_media_target_limit",
         )
+    if inline_target_count:
+        try:
+            validate_list_text_structure(html, list_items)
+        except ListContentError as exc:
+            raise MediaInsertionError(
+                str(exc), code="multi_game_media_targets_unbound" if multi_game else "list_text_structure_invalid",
+            ) from exc
     return missing_items, inline_target_count
 
 
@@ -301,15 +320,9 @@ def _multi_game_media_targets(
                     code="multi_game_media_targets_unbound",
                 )
             matched_item_ids.add(matches[0].identity)
-        covered = {
-            row.get("item_identity")
-            for row in [*list_item_media_assets(title, html, categories), *retained]
-        }
-        if max(inline_deficit, sum(item.identity not in covered for item in list_items)) > MEDIA_BATCH_MAX_INLINE_TARGETS:
-            raise MediaInsertionError(
-                f"a lista excede o limite seguro de {MEDIA_BATCH_MAX_INLINE_TARGETS} alvos inline",
-                code="multi_game_media_slots_unavailable",
-            )
+        _list_media_requirements(
+            title, html, categories, list_items, promised_items, retained, inline_deficit, multi_game=True,
+        )
         return None  # The existing numbered-list planner remains authoritative.
     if media_source_policy != "credit_only":
         raise MediaInsertionError(
@@ -425,6 +438,48 @@ def normalize_batch_editorial_copy(batch: dict[str, Any], root: Path) -> None:
         if repaired != body:
             editorial["cleaned_html"] = repaired
 
+
+
+
+def prevalidate_batch_editorial_prose(batch: dict[str, Any], root: Path) -> None:
+    """Emit a post-local text retry before signing and before media discovery."""
+    batch_id = batch["batch_id"]
+    directory = batch_directory(root, batch_id)
+    for item in batch["results"]:
+        editorial = item.get("editorial") or {}
+        if item["status"] != "ok" or (editorial.get("site_relevance") or {}).get("decision") != "process":
+            continue
+        try:
+            context = json.loads((directory / f'post-{item["post_id"]}.json').read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue  # The media bridge owns validation of the prepared envelope.
+        if not isinstance(context, dict) or context.get("post_id") != item["post_id"]:
+            continue
+        if isinstance(context.get("partial_resume"), dict):
+            # The locked legacy body is independently checked by the media
+            # bridge. Keep manual-review diagnostics out of model retry.
+            continue
+        progress = context.get("v1_media_progress") or {}
+        if progress.get("finalization_pending"):
+            continue  # Do not turn an already verified write into fresh editorial work.
+        draft = progress.get("resume_draft") or {}
+        body = editorial.get("cleaned_html") or draft.get("cleaned_html") or context.get("cleaned_html")
+        if not isinstance(body, str) or not body.strip():
+            continue
+        seo = editorial.get("seo") or draft.get("seo") or {}
+        issue = v1_editorial_prose_issue(
+            body, title=str(seo.get("title") or editorial.get("title") or context.get("title") or ""),
+            focus_keyword=str(seo.get("focus_keyword") or ""),
+        )
+        if not issue:
+            continue
+        code, reason = issue
+        item.pop("editorial", None)
+        item.update(
+            status="needs_retry", retry_kind="text", failure_class="editorial_text_preflight",
+            retryable=True, error_code=V1_TEXT_PREFLIGHT_PREFIX + code,
+            reason=f"editorial_text_preflight:{code}: {reason}",
+        )
 
 
 def normalize_batch_featured_repeat(batch: dict[str, Any], root: Path) -> None:
@@ -1290,6 +1345,7 @@ def load_editorial_batch(path: Path | str) -> dict[str, Any]:
         seen.add(post_id)
         failure_class = str(item.get("failure_class") or "")
         retryable = item.get("retryable", True)
+        error_code = str(item.get("error_code") or "")
         normalized.append({
             "post_id": post_id,
             "status": status,
@@ -1297,6 +1353,9 @@ def load_editorial_batch(path: Path | str) -> dict[str, Any]:
             "retry_mode": str(item.get("retry_mode") or "").strip(),
             "retry_kind": str(item.get("retry_kind") or "none").strip(),
             "failure_class": failure_class if failure_class in _EDITORIAL_FAILURE_CLASSES else "",
+            **({"error_code": error_code} if failure_class == "editorial_text_preflight"
+               and error_code.startswith(V1_TEXT_PREFLIGHT_PREFIX)
+               and error_code.removeprefix(V1_TEXT_PREFLIGHT_PREFIX) in V1_TEXT_PREFLIGHT_MESSAGES else {}),
             "retryable": retryable if isinstance(retryable, bool) else True,
             "http_status": (
                 int(item["http_status"])
@@ -1893,13 +1952,21 @@ def _model_facing_context(envelope: dict[str, Any]) -> dict[str, Any]:
     context = {key: envelope[key] for key in _MODEL_FACING_KEYS if key in envelope}
     # The prepared body is already projected above. Expose only its locked
     # game identity, not the checkpoint, hashes or retained attachment rows.
+    issue = None
     resume = envelope.get("partial_resume")
     if resume is not None:
         context["media_only_resume"] = {"game_name": resume["binding"]["game_name"] or None}
     else:
         progress_draft = (envelope.get("v1_media_progress") or {}).get("resume_draft")
         if progress_draft is not None:
-            context["media_only_resume"] = {"game_name": progress_draft.get("game_name") or None}
+            seo = progress_draft.get("seo") or {}
+            issue = v1_editorial_prose_issue(
+                progress_draft["cleaned_html"],
+                title=str(seo.get("title") or envelope.get("title") or ""),
+                focus_keyword=str(seo.get("focus_keyword") or ""),
+            )
+            if not issue:
+                context["media_only_resume"] = {"game_name": progress_draft.get("game_name") or None}
     if "media_only_resume" not in context and envelope.get("published_coverage"):
         context["published_coverage"] = envelope["published_coverage"]
     requirements = envelope.get("requirements") or {}
@@ -1916,6 +1983,13 @@ def _model_facing_context(envelope: dict[str, Any]) -> dict[str, Any]:
             ),
         },
     }
+    prior_issue = envelope.get("previous_text_preflight")
+    if issue or prior_issue in V1_TEXT_PREFLIGHT_MESSAGES:
+        code, reason = issue or (prior_issue, V1_TEXT_PREFLIGHT_MESSAGES[prior_issue])
+        context["requirements"]["editorial_text_preflight"] = {
+            "code": code, "reason": reason,
+            **({"keep_game_name": progress_draft.get("game_name")} if issue else {}),
+        }
     # Facts about prose structure, not an image quota or a request to find
     # media. Do not suggest rewriting an already verified media-only resume.
     if "media_only_resume" not in context:
@@ -1946,6 +2020,7 @@ def _is_post_local_resume_refusal(exc: V1PartialResumeError) -> bool:
         "partial_resume_unbound",
         "partial_resume_source_changed",
         "partial_resume_listicle_requires_review",
+        "partial_resume_text_review_required",
         "partial_attachment_record_invalid",
         "partial_attachment_changed",
         "retained_media_manifest_invalid",
@@ -2067,9 +2142,17 @@ def prepare_batch(
                     envelope["coverage_lookup"] = lookup_status
                     if coverage:
                         envelope["published_coverage"] = coverage
+                # Carry forward only a stable local diagnosis for the same
+                # source; an old retry cannot alter eligibility or an edited post.
+                source_signature = _post_write_guard_signature(post)
+                previous_reason = previous_v1_deferral_reason(root, post, signature=source_signature)
+                if previous_reason.startswith(V1_TEXT_PREFLIGHT_PREFIX):
+                    code = previous_reason.removeprefix(V1_TEXT_PREFLIGHT_PREFIX)
+                    if code in V1_TEXT_PREFLIGHT_MESSAGES:
+                        envelope["previous_text_preflight"] = code
                 context_file = directory / f"post-{post_id}.json"
                 _write_json(context_file, {
-                    **envelope, "queue_source_signature": _post_write_guard_signature(post),
+                    **envelope, "queue_source_signature": source_signature,
                     "fresh_media_layout_source": _is_v1_fresh_media_layout_source(post, root, post_id),
                 })
                 # Keep the legacy single-post artifact useful when a batch item is
@@ -2122,6 +2205,15 @@ def prepare_batch(
         except V1DeferralStorageError:
             raise
         except V1PartialResumeError as exc:
+            if exc.error_code == "partial_resume_text_review_required":
+                items.append({
+                    "post_id": post_id, "status": "preflight_blocked",
+                    "error_code": exc.error_code, "reason": str(exc),
+                    "action_code": "manual_review_required", "retryable": False,
+                    "action": "revise o texto e o vínculo do checkpoint sem recriar ou apagar os anexos",
+                    "wordpress_changed": False,
+                })
+                continue
             items.append({
                 "post_id": post_id, "status": "error", "error": str(exc),
                 "error_code": exc.error_code, "error_class": "partial_resume",

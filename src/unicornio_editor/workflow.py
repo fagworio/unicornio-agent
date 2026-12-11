@@ -357,8 +357,9 @@ def _is_v1_fresh_media_layout_source(post: dict[str, Any], root: Path, post_id: 
 class V1PartialResumeError(WorkflowError):
     """A retained inline attachment or its recorded layout cannot be reused safely."""
 
-    def __init__(self, code: str, *, post_id: int) -> None:
-        super().__init__(f"{code}: post {post_id}")
+    def __init__(self, code: str, *, post_id: int, changed_fields: tuple[str, ...] = ()) -> None:
+        detail = f" ({', '.join(changed_fields)})" if changed_fields else ""
+        super().__init__(f"{code}: post {post_id}{detail}")
         self.error_code = code
 
 
@@ -381,6 +382,18 @@ def _v1_partial_binding(post: dict[str, Any], editorial: dict[str, Any]) -> dict
         "body": hashlib.sha256(editorial["cleaned_html"].encode()).hexdigest(),
         "game_name": str(editorial.get("game_name") or ""),
     }
+
+
+def guard_v1_classic_partial_prose(body: str, post_id: int) -> None:
+    """A classic checkpoint permits SEO edits, but not changes to its bound HTML."""
+    from .content_quality import v1_editorial_prose_issue
+
+    issue = v1_editorial_prose_issue(body)
+    if issue:
+        raise V1PartialResumeError(
+            "partial_resume_text_review_required", post_id=post_id,
+            changed_fields=(issue[0],),
+        )
 
 
 def verified_v1_partial_resume(
@@ -413,6 +426,7 @@ def verified_v1_partial_resume(
         raise V1PartialResumeError("partial_resume_source_changed", post_id=post_id)
     if _v1_is_listicle(post, draft, body):
         raise V1PartialResumeError("partial_resume_listicle_requires_review", post_id=post_id)
+    guard_v1_classic_partial_prose(body, post_id)
     slots: set[int] = set()
     ids: set[int] = set()
     urls: set[str] = set()
@@ -708,11 +722,17 @@ def bind_v1_media_progress_editorial(
 
 def guard_v1_partial_subject(progress: dict[str, Any], editorial: dict[str, Any]) -> None:
     subject = tuple(progress.get("subject") or ())
-    matches = bool(subject and subject[0] and subject == _v1_media_subject(editorial))
+    current = _v1_media_subject(editorial)
+    matches = bool(subject and subject[0] and subject == current)
     if not matches and progress.get("protect_partial_inline"):
         # Never replace a proven partial journal with an empty one just because
         # the newly resolved editorial identity would not accept its rows.
-        raise V1PartialResumeError("partial_resume_subject_changed", post_id=progress["post_id"])
+        fields = ("primary_subject", "subject_type")
+        changed = tuple(field for field, saved, proposed in zip(fields, subject, current) if saved != proposed)
+        raise V1PartialResumeError(
+            "partial_resume_subject_changed", post_id=progress["post_id"],
+            changed_fields=changed or ("subject_checkpoint",),
+        )
 
 
 def place_v1_retained_media(

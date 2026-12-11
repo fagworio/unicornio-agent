@@ -62,6 +62,19 @@ def test_receipt_records_cycle_then_closes_on_explicit_budget_reason(cycle):
     assert report["remaining_post_ids"] == [3, 4, 5]
     assert report["unreconciled_commands"] == []
     assert report["single_checkout_source_sha"] == "a" * 40
+    one, two, three, four, five = report["post_progress"]
+    assert [stage["status"] for stage in one["stages"].values()] == ["selected", "prepared", "generated", "ready"]
+    assert [stage["status"] for stage in two["stages"].values()] == [
+        "selected", "prepared", "generated", "discovery_reported", "partial",
+    ]
+    assert two["stages"]["apply"]["retry"]["next_retry_at"] == "2026-12-03T21:00:00+00:00"
+    assert three["latest_stage"] == four["latest_stage"] == "preparation"
+    assert three["stages"]["preparation"]["status"] == "prepared"
+    assert five["latest_stage"] == "selection"
+    assert report["terminal"]["diagnostic"] == {
+        "evidence": "last_command_signal", "command": "cards", "stage": "selection",
+        "invocation_id": report["stages"][-1]["invocation_id"], "signal": "budget",
+    }
     raw = Path(result["receipt"]).read_text()
     assert "private-" not in raw
     assert output.name not in raw
@@ -140,6 +153,10 @@ def test_cli_cards_and_finish_act_on_same_durable_receipt(cycle, monkeypatch, ca
     assert output["terminal_reason"] == "deadline_reached"
     assert output["remaining_post_ids"] == [8]
     assert read()["status"] == "closed"
+    stage = read()["stages"][0]
+    assert stage["budget_before"]["posts_touched_count"] == stage["budget_after"]["posts_touched_count"] == 0
+    assert stage["command_duration_ms"] >= 0
+    assert read()["terminal"]["diagnostic"] == {"evidence": "not_recorded"}
 
 
 def test_git_stamp_requires_actual_clean_tracked_source(tmp_path, monkeypatch):
@@ -379,6 +396,88 @@ def test_cooperative_deferral_is_not_ready_or_a_killed_command(cycle):
     assert saved["stages"][-1]["post_results"][0]["reason_category"] == "time_budget"
 
 
+def test_receipt_records_observed_budget_retry_and_timings_without_payload(cycle, monkeypatch):
+    root, event, read = cycle
+    monkeypatch.setattr(receipt, "_now", lambda: "2026-12-11T10:59:59.000+00:00")
+    event("cards", {"cards": [{"id": 1, "state": "partial", "retry_mode": "featured_only", "attempts": 2}]})
+    event("prepare-batch", {"items": [{"post_id": 1, "status": "prepared", "editorial_mode": "verified_media_resume"}]})
+    token = receipt.start_v1_cycle_stage(root, "apply-batch", input_post_ids=[1, 2, 3])
+    monkeypatch.setattr(receipt, "_now", lambda: "2026-12-11T11:00:01.875+00:00")
+    receipt.record_v1_cycle_stage(
+        root, "apply-batch", token, {
+            "session": {"context_bytes_used": 150, "context_bytes_budget": 200, "remaining_posts": 0,
+                        "posts_touched": [1], "session_id": "private-id"},
+            "posts": [
+                {"post_id": 1, "status": "deferred", "error_code": "apply_time_deferred",
+                 "phase": "ready_commit", "retryable": True, "next_retry_at": "private-unsafe"},
+                {"post_id": 2, "status": "needs_rework",
+                 "images": {"required": 4, "valid": 4, "url": "https://private.test"},
+                 "failed": [{"name": "qualidade_texto", "detail": "private-copy"}, {"name": "private-code"}]},
+            ],
+            "remaining_post_ids": [3],
+        }, apply_timings_ms={1: 710, 2: 503, 3: True},
+    )
+    saved = read()
+    assert saved["stages"][-1]["budget_after"] == {
+        "remaining_posts": 0, "context_bytes_used": 150, "context_bytes_budget": 200, "remaining_context_bytes": 50,
+    }
+    assert "budget_before" not in saved["stages"][-1]
+    assert saved["stages"][-1]["command_duration_ms"] == 2875
+    one, two, three = saved["post_progress"]
+    assert one["apply_time_deferred_count"] == 1
+    assert one["stages"]["selection"]["retry"] == {"attempts": 2, "mode": "featured_only"}
+    assert one["stages"]["preparation"]["retry"] == {"editorial_mode": "verified_media_resume"}
+    assert one["stages"]["apply"] == {
+        "invocation_id": token, "status": "deferred", "reason_category": "time_budget",
+        "reason_code": "apply_time_deferred", "deferred": True, "retry": {"retryable": True},
+        "deferred_phase": "ready_commit", "apply_duration_ms": 710,
+    }
+    assert two["stages"]["apply"]["images"] == {"required": 4, "valid": 4}
+    assert two["stages"]["apply"]["failed_checks"] == ["qualidade_texto"]
+    assert three["stages"]["apply"] == {"invocation_id": token, "status": "not_processed"}
+    assert saved["ready_post_ids"] == []
+    assert "private-" not in json.dumps(saved)
+    assert "private.test" not in json.dumps(saved)
+
+
+def test_selection_stop_attributes_only_previously_observed_exhaustion(cycle):
+    root, _, read = cycle
+    token = receipt.start_v1_cycle_stage(root, "cards")
+    receipt.record_v1_cycle_stage(
+        root, "cards", token, {"error_code": "budget_exhausted", "session": {"remaining_posts": 1}},
+        budget_before={"remaining_posts": 0, "posts_reserved_capacity_count": 0, "context_budget_exceeded": False},
+    )
+    receipt.finish_v1_cycle(root, "budget_exhausted")
+    assert read()["terminal"]["diagnostic"]["resource"] == "posts_touched"
+
+
+def test_discovery_and_retained_media_refusal_are_not_apply_or_ready(cycle):
+    _, event, read = cycle
+    event("media-resolve-batch", {
+        "posts": [{"post_id": 1, "candidates": [{"source_page_url": "https://private.test"}]}],
+        "rejected_posts": [{"post_id": 2, "error_code": "retained_media_input_invalid", "field": "existing_media_ids"}],
+    }, post_ids=[1, 2])
+    saved = read()
+    one, two = saved["post_progress"]
+    assert one["stages"]["media"]["status"] == "discovery_reported"
+    assert two["stages"]["media"]["status"] == "preflight_blocked"
+    assert two["stages"]["media"]["reason_code"] == "retained_media_input_invalid"
+    assert saved["applied_post_ids"] == saved["ready_post_ids"] == []
+    assert "private.test" not in json.dumps(saved)
+
+
+def test_reconciliation_requires_explicit_per_id_evidence(cycle):
+    _, event, read = cycle
+    event("apply-batch", {
+        "stopped": "apply_batch_requires_reconciliation",
+        "unresolved_post_ids": [1],
+        "remaining_post_ids": [1, 2],
+    }, post_ids=[1, 2])
+    one, two = read()["post_progress"]
+    assert one["stages"]["apply"]["status"] == "reconciliation_required"
+    assert two["stages"]["apply"]["status"] == "not_processed"
+
+
 def test_budget_caps_media_calls_and_preserves_a_sibling_margin():
     import time
     from unicornio_editor.apply_budget import ApplyBudget, ApplyDeferred
@@ -389,3 +488,27 @@ def test_budget_caps_media_calls_and_preserves_a_sibling_margin():
     assert budget.media_timeout(1, "featured_vision") == 1
     with pytest.raises(ApplyDeferred, match="featured_vision"):
         ApplyBudget(time.monotonic() + 30, http_timeout=10, has_sibling=True).media_timeout(90, "featured_vision")
+
+
+def test_receipt_keeps_compact_partial_counts_and_redacts_media_details():
+    from unicornio_editor.v1_cycle_receipt import _outcomes
+
+    rows = _outcomes([
+        {"post_id": 1, "status": "partial", "partial": {
+            "required": 4, "completed": 3, "missing": 1,
+            "featured": {"url": "https://private.example/cover"},
+        }},
+        {"post_id": 2, "status": "partial", "partial": {
+            "required": 4, "completed": 4, "missing": 0,
+        }},
+        {"post_id": 3, "status": "partial", "partial": {
+            "required": True, "completed": "2", "missing": -1,
+        }},
+        {"post_id": 4, "status": "preflight_blocked", "error_code": "partial_resume_text_review_required",
+         "retryable": False},
+    ])
+    assert rows[0]["images"] == {"required": 4, "valid": 3, "missing": 1}
+    assert rows[1]["images"] == {"required": 4, "valid": 4, "missing": 0}
+    assert "images" not in rows[2] and "private.example" not in str(rows)
+    assert rows[3]["reason_code"] == "partial_resume_text_review_required"
+    assert rows[3]["retry"] == {"retryable": False}
