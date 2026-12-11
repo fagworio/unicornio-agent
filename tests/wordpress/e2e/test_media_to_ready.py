@@ -2316,6 +2316,12 @@ def _v1_mixed_rework_resume(
             "armadilhas, abrir caminhos alternativos e entender como os inimigos protegem cada passagem.</p>"
             for number in range(1, paragraphs + 1)
         )
+        if supplemental_search or stale_partial_quota:
+            # A media-only retry cannot repair the bound prose. Start these
+            # fixtures with a real heading and keep the missing media unchanged.
+            lead_end = first["cleaned_html"].index("</p>") + len("</p>")
+            body = first["cleaned_html"]
+            first["cleaned_html"] = body[:lead_end] + "<h2>Travessia pelos corredores de Pharloom</h2>" + body[lead_end:]
         if complete_text_rework:
             first["cleaned_html"] = (
                 "<p>Vale ressaltar que Hollow Knight Silksong expande a exploração de Pharloom.</p>"
