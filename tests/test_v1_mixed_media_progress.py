@@ -539,3 +539,32 @@ def test_ordinary_retry_does_not_spend_a_slot_on_a_proven_cover_derivative(case)
     assert placed() == [102]
     del client.assets[7]
     assert placed() == [101, 102]
+
+
+def test_classic_partial_with_bad_bound_text_requests_review_and_keeps_checkpoint(
+    partial_with_non_game_subject,
+):
+    from unicornio_editor.batch import prepare_batch, resolve_batch_editorial_defaults
+
+    client, config, root, post, editorial = partial_with_non_game_subject
+    checkpoint = root / "backups/42/editorial.partial.json"
+    draft = checkpoint.with_name("editorial.draft.json")
+    invalid = {**editorial, "cleaned_html": "<p>Vale ressaltar que Arcadia Prime voltou.</p>" + editorial["cleaned_html"]}
+    saved = json.loads(checkpoint.read_bytes())
+    saved.pop("v1_media_progress")
+    saved["resume_binding"] = wf._v1_partial_binding(post, invalid)
+    wf._save_draft(root, 42, invalid)
+    wf._save_partial_manifest(root, 42, saved)
+    contents = checkpoint.read_bytes(), draft.read_bytes()
+    prepared = prepare_batch(client, config, root, [42], batch_id="classic-text-review")
+    [failure] = prepared["items"]
+    assert failure["error_code"] == "partial_resume_text_review_required"
+    assert failure["action_code"] == "manual_review_required" and failure["retryable"] is False
+    assert json.loads(Path(prepared["editorial_input"]).read_bytes())["posts"] == []
+    blocked = resolve_batch_editorial_defaults(client, {"items": [{"post_id": 42, "editorial": invalid}]},
+                                              root=root, config=config)
+    assert blocked["items"][0]["media_assembly_error"]["error_code"] == failure["error_code"]
+    with pytest.raises(wf.V1PartialResumeError, match="partial_resume_text_review_required"):
+        wf.apply_editorial(client, config, root, 42, invalid)
+    assert (checkpoint.read_bytes(), draft.read_bytes()) == contents
+    assert not client.updated

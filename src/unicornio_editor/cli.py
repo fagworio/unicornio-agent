@@ -1760,6 +1760,9 @@ def _apply_editorial_batch(
                     **({
                         "action_code": "verify_partial_resume",
                         "action": "verifique o rascunho e os anexos retidos; não recrie nem apague automaticamente",
+                        **({"action_code": "manual_review_required", "retryable": False,
+                            "action": "revise o texto e o vínculo do checkpoint sem recriar ou apagar os anexos"}
+                           if media_assembly_error["error_code"] == "partial_resume_text_review_required" else {}),
                     } if media_assembly_error["error_code"].startswith(("partial_", "retained_media_")) else {
                         "action_code": "editorial_restructure_required",
                         "action": "revise a estrutura editorial deste post sem reduzir a cota ou o espaçamento",
@@ -4493,6 +4496,18 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
 
     cycle_budget_before = None
+    cycle_budget_config = None
+
+    def observed_cycle_budget():
+        if not cycle_attempt or cycle_budget_config is None:
+            return None
+        from . import session_budget as read_session_budget
+
+        try:
+            return read_session_budget.status(cycle_root, cycle_budget_config)
+        except read_session_budget.SessionBudgetError:
+            return None  # Diagnostics never change a command's outcome.
+
     receipt_apply_timings: dict[int, int] = {}
 
     def cycle_result(
@@ -4509,7 +4524,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             failure_category=failure_category, failure_code=failure_code, http_status=http_status,
             exit_code=2 if error_kind else None,
             input_post_ids=cycle_ids, input_path=cycle_input,
-            budget_before=cycle_budget_before, apply_timings_ms=receipt_apply_timings,
+            budget_before=cycle_budget_before, budget_after=observed_cycle_budget(),
+            apply_timings_ms=receipt_apply_timings,
             output_path=Path(output) if isinstance(output, (str, Path)) and output else None,
         )
         cycle_attempt = None
@@ -4638,6 +4654,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 0 if result.get("status") in {"SUPPORTED", "DEGRADED", "UNVERIFIED"} else 2
         _carregar_env_do_projeto()
         config = load_config()
+        cycle_budget_config = config
+        cycle_budget_before = observed_cycle_budget()
         if args.command == "apply" and getattr(args, "dry_run", False):
             config = replace(config, dry_run=True)
         client = WordPressClient(config)

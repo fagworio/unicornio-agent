@@ -488,3 +488,27 @@ def test_budget_caps_media_calls_and_preserves_a_sibling_margin():
     assert budget.media_timeout(1, "featured_vision") == 1
     with pytest.raises(ApplyDeferred, match="featured_vision"):
         ApplyBudget(time.monotonic() + 30, http_timeout=10, has_sibling=True).media_timeout(90, "featured_vision")
+
+
+def test_receipt_keeps_compact_partial_counts_and_redacts_media_details():
+    from unicornio_editor.v1_cycle_receipt import _outcomes
+
+    rows = _outcomes([
+        {"post_id": 1, "status": "partial", "partial": {
+            "required": 4, "completed": 3, "missing": 1,
+            "featured": {"url": "https://private.example/cover"},
+        }},
+        {"post_id": 2, "status": "partial", "partial": {
+            "required": 4, "completed": 4, "missing": 0,
+        }},
+        {"post_id": 3, "status": "partial", "partial": {
+            "required": True, "completed": "2", "missing": -1,
+        }},
+        {"post_id": 4, "status": "preflight_blocked", "error_code": "partial_resume_text_review_required",
+         "retryable": False},
+    ])
+    assert rows[0]["images"] == {"required": 4, "valid": 3, "missing": 1}
+    assert rows[1]["images"] == {"required": 4, "valid": 4, "missing": 0}
+    assert "images" not in rows[2] and "private.example" not in str(rows)
+    assert rows[3]["reason_code"] == "partial_resume_text_review_required"
+    assert rows[3]["retry"] == {"retryable": False}

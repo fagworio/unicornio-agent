@@ -524,3 +524,14 @@ na retomada. O conteúdo e o hash READY continuam sujeitos ao readback WordPress
 O corte duro continua registrando `deadline_interrupted` e exige verificação
 do efeito. Este mecanismo não libera locks deixados por cortes anteriores,
 não roda reconciliação do Publisher e não muda a janela de publicação.
+
+### PARTIAL clássico com texto preso ao checkpoint
+
+`partial_resume_text_review_required` indica que o HTML vinculado tem uma
+reprovação textual que a retomada só de mídia não consegue corrigir. A
+tentativa não chama geração, busca ou apply para esse ID e a rotação da
+fila continua. A revisão é explícita: não edite hashes, não reutilize um
+manifesto em outro HTML e não exclua os anexos para contornar o bloqueio.
+O caminho incremental com prova de identidade permanece separado e admite
+correção legítima com revalidação. Uma releitura posterior do caso clássico
+pode voltar a sinalizar a revisão, mas não consome nova tentativa editorial.

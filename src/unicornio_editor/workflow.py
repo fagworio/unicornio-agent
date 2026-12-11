@@ -384,6 +384,18 @@ def _v1_partial_binding(post: dict[str, Any], editorial: dict[str, Any]) -> dict
     }
 
 
+def guard_v1_classic_partial_prose(body: str, post_id: int) -> None:
+    """A classic checkpoint permits SEO edits, but not changes to its bound HTML."""
+    from .content_quality import v1_editorial_prose_issue
+
+    issue = v1_editorial_prose_issue(body)
+    if issue:
+        raise V1PartialResumeError(
+            "partial_resume_text_review_required", post_id=post_id,
+            changed_fields=(issue[0],),
+        )
+
+
 def verified_v1_partial_resume(
     client: Any, root: Path, post: dict[str, Any],
 ) -> dict[str, Any] | None:
@@ -414,6 +426,7 @@ def verified_v1_partial_resume(
         raise V1PartialResumeError("partial_resume_source_changed", post_id=post_id)
     if _v1_is_listicle(post, draft, body):
         raise V1PartialResumeError("partial_resume_listicle_requires_review", post_id=post_id)
+    guard_v1_classic_partial_prose(body, post_id)
     slots: set[int] = set()
     ids: set[int] = set()
     urls: set[str] = set()

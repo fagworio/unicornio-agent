@@ -71,6 +71,7 @@ from .workflow import (
     resolve_editorial_defaults,
     place_v1_retained_media,
     bind_v1_media_progress_editorial,
+    guard_v1_classic_partial_prose,
     guard_v1_partial_subject,
     _v1_original_cover_urls,
     verified_v1_media_progress,
@@ -257,6 +258,7 @@ def _bind_partial_editorial(
         raise V1PartialResumeError(
             "partial_resume_editorial_changed", post_id=post_id, changed_fields=changed,
         )
+    guard_v1_classic_partial_prose(resume["body"], post_id)
     editorial["cleaned_html"] = resume["body"]
 
 
@@ -452,6 +454,10 @@ def prevalidate_batch_editorial_prose(batch: dict[str, Any], root: Path) -> None
         except (OSError, ValueError):
             continue  # The media bridge owns validation of the prepared envelope.
         if not isinstance(context, dict) or context.get("post_id") != item["post_id"]:
+            continue
+        if isinstance(context.get("partial_resume"), dict):
+            # The locked legacy body is independently checked by the media
+            # bridge. Keep manual-review diagnostics out of model retry.
             continue
         progress = context.get("v1_media_progress") or {}
         if progress.get("finalization_pending"):
@@ -2014,6 +2020,7 @@ def _is_post_local_resume_refusal(exc: V1PartialResumeError) -> bool:
         "partial_resume_unbound",
         "partial_resume_source_changed",
         "partial_resume_listicle_requires_review",
+        "partial_resume_text_review_required",
         "partial_attachment_record_invalid",
         "partial_attachment_changed",
         "retained_media_manifest_invalid",
@@ -2198,6 +2205,15 @@ def prepare_batch(
         except V1DeferralStorageError:
             raise
         except V1PartialResumeError as exc:
+            if exc.error_code == "partial_resume_text_review_required":
+                items.append({
+                    "post_id": post_id, "status": "preflight_blocked",
+                    "error_code": exc.error_code, "reason": str(exc),
+                    "action_code": "manual_review_required", "retryable": False,
+                    "action": "revise o texto e o vínculo do checkpoint sem recriar ou apagar os anexos",
+                    "wordpress_changed": False,
+                })
+                continue
             items.append({
                 "post_id": post_id, "status": "error", "error": str(exc),
                 "error_code": exc.error_code, "error_class": "partial_resume",

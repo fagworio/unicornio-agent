@@ -47,6 +47,7 @@ _POST_REASON_GROUPS = {
         "editorial_text_preflight_focus_keyword_mismatch", "editorial_text_preflight_editorial_dash",
         "editorial_text_preflight_generic_editorial_phrase", "editorial_text_preflight_descriptive_headings_missing",
         "editorial_text_preflight_list_text_structure_invalid", "list_text_structure_invalid",
+        "partial_resume_text_review_required",
     },
     "media": {"retained_media_input_invalid"},
     "protection": {
@@ -238,6 +239,11 @@ def _outcomes(value, timings: dict[int, int] | None = None) -> list[dict]:
         if type(duration) is int and 0 <= duration <= 2**53:
             item["apply_duration_ms"] = duration
         missing = _counts(row.get("images"), ("required", "valid", "missing"))
+        partial = _counts(row.get("partial"), ("required", "completed", "missing"))
+        if partial and status == "partial":
+            if "completed" in partial:
+                partial["valid"] = partial.pop("completed")
+            missing = {**missing, **partial}
         if missing:
             item["images"] = missing
         failed = [item.get("name") for item in _rows(row.get("failed"))]
@@ -481,7 +487,8 @@ def record_v1_cycle_stage(
     generated_post_ids: Iterable[int] = (), output_path: str | Path | None = None, error_kind: str | None = None,
     failure_category: str | None = None, failure_code: str | None = None,
     http_status: int | None = None, exit_code: int | None = None,
-    budget_before: dict | None = None, apply_timings_ms: dict[int, int] | None = None,
+    budget_before: dict | None = None, budget_after: dict | None = None,
+    apply_timings_ms: dict[int, int] | None = None,
 ) -> None:
     if command not in _STAGES or not invocation or not (run_id := _run_id()):
         return
@@ -490,7 +497,7 @@ def record_v1_cycle_stage(
     patch = {"state": "failed" if error_kind else "returned", "ended_at": _now()}
     if budget := _budget_snapshot(budget_before):
         patch["budget_before"] = budget
-    if budget := _budget_snapshot(result.get("session")):
+    if budget := _budget_snapshot(budget_after if budget_after is not None else result.get("session")):
         patch["budget_after"] = budget
     if error_kind:
         patch["error_kind"] = error_kind
