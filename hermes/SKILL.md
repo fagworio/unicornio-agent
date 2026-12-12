@@ -28,6 +28,24 @@ algo falhar) e `references/hash-imagens-analise.md` (frames repetidos).
 
 ## Executor oficial V1 — regra de precedência
 
+<!-- v1-cron-admission:start -->
+No disparo do cron (não em sessão manual), antes de `cards`, confira se o
+`running` pertence à própria invocação. Use o ID do job do cabeçalho do
+disparo, não o ID de execução listado por `hermes cron list`:
+
+```bash
+.venv/bin/python hermes/editorial-cron-admission.py --job-id ID_DO_JOB
+```
+
+Só `self_only` confirma que o registro do scheduler é deste disparo. Siga o
+fluxo normal se não houver outro bloqueio real. `blocked` ou `unknown` neste
+preflight exigem `NO_TRIGGER` com o motivo retornado. Não defina
+`HERMES_SESSION_ID` manualmente, compare horários ou ignore todo o job.
+Isso não libera processo escritor distinto, lock, gravação não conciliada,
+proteção de época nem margem antes do Publisher. A indicação genérica de
+`running` do mesmo disparo, por si só, não é prova de ciclo editorial aberto.
+<!-- v1-cron-admission:end -->
+
 O cron editorial restaura o fluxo V1 por comandos explícitos e idempotentes:
 
 ```bash
