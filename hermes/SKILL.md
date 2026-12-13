@@ -30,11 +30,12 @@ algo falhar) e `references/hash-imagens-analise.md` (frames repetidos).
 
 <!-- v1-cron-admission:start -->
 No disparo do cron (não em sessão manual), antes de `cards`, confira se o
-`running` pertence à própria invocação. Use o ID do job do cabeçalho do
-disparo, não o ID de execução listado por `hermes cron list`:
+`running` pertence à própria invocação. Rode o comando exatamente como
+abaixo, sem argumentos ou variáveis adicionais. O helper resolve o job
+Editorial pelo nome e diretório no catálogo local do Hermes:
 
 ```bash
-.venv/bin/python hermes/editorial-cron-admission.py --job-id ID_DO_JOB
+.venv/bin/python hermes/editorial-cron-admission.py
 ```
 
 Só `self_only` confirma que o registro do scheduler é deste disparo. Siga o

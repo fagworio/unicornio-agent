@@ -1,7 +1,10 @@
 from contextlib import closing
 from pathlib import Path
+import json
 import runpy
 import sqlite3
+import subprocess
+import sys
 
 import pytest
 
@@ -69,3 +72,74 @@ def test_does_not_create_missing_database(ledger):
     executions.unlink()
     assert check(home, JOB, SESSION)["reason"] == "cron_evidence_unavailable"
     assert not executions.exists()
+
+HELPER = Path(__file__).resolve().parents[1] / "hermes" / "editorial-cron-admission.py"
+
+
+@pytest.fixture
+def installed_job(ledger):
+    home, _, _ = ledger
+    entry = {
+        "id": JOB,
+        "name": "UnicornioHater editorial pending",
+        "workdir": str(HELPER.parents[1]),
+    }
+    catalog = home / "cron" / "jobs.json"
+    catalog.write_text(json.dumps({"jobs": [entry]}))
+    return home, catalog, entry
+
+
+def invoke(home, *args, session=SESSION):
+    result = subprocess.run(
+        [sys.executable, str(HELPER), *args],
+        env={"HERMES_HOME": str(home), "HERMES_SESSION_ID": session},
+        cwd=home,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    return result.returncode, json.loads(result.stdout)
+
+
+def test_cli_does_not_depend_on_job_id_in_subprocess_environment(installed_job):
+    home, _, _ = installed_job
+    assert invoke(home) == (0, {"status": "self_only", "execution_id": OWN})
+
+
+def test_cli_rejects_wrong_asserted_job_and_session(installed_job):
+    home, _, _ = installed_job
+    assert invoke(home, "--job-id", "") == (
+        1, {"status": "unknown", "reason": "cron_job_argument_mismatch"}
+    )
+    assert invoke(home, session="") == (
+        1, {"status": "unknown", "reason": "cron_session_unverified"}
+    )
+
+
+@pytest.mark.parametrize("problem", ["duplicate", "other_workdir", "invalid", "missing"])
+def test_cli_fails_closed_when_catalog_cannot_bind_the_job(installed_job, problem):
+    home, catalog, entry = installed_job
+    if problem == "missing":
+        catalog.unlink()
+    elif problem == "invalid":
+        catalog.write_text("not JSON")
+    else:
+        jobs = [entry, {**entry, "id": "other"}] if problem == "duplicate" else [
+            {**entry, "workdir": "/other/checkout"}
+        ]
+        catalog.write_text(json.dumps({"jobs": jobs}))
+    assert invoke(home) == (1, {"status": "unknown", "reason": "cron_catalog_unverified"})
+
+
+def test_cli_does_not_exclude_another_running_execution(installed_job, ledger):
+    home, _, _ = installed_job
+    _, _, executions = ledger
+    sql(executions, "INSERT INTO executions VALUES (?, 'claimed', ?)", (OTHER, JOB))
+    assert invoke(home) == (1, {"status": "blocked", "reason": "another_cron_execution"})
+
+
+def test_cli_does_not_trust_the_catalog_without_live_own_execution(installed_job, ledger):
+    home, _, _ = installed_job
+    _, _, executions = ledger
+    sql(executions, "UPDATE executions SET status = 'completed'")
+    assert invoke(home) == (1, {"status": "unknown", "reason": "cron_execution_not_running"})
