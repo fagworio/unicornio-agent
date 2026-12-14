@@ -4513,7 +4513,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     def cycle_result(
         result: dict | None = None, *, error_kind: str | None = None,
         failure_category: str | None = None, failure_code: str | None = None,
-        http_status: int | None = None,
+        http_status: int | None = None, timeout_measurements: dict | None = None,
     ) -> None:
         nonlocal cycle_attempt
         if cycle_attempt is None:
@@ -4522,7 +4522,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         record_v1_cycle_stage(
             cycle_root, args.command, cycle_attempt, result or {}, error_kind=error_kind,
             failure_category=failure_category, failure_code=failure_code, http_status=http_status,
-            exit_code=2 if error_kind else None,
+            exit_code=2 if error_kind else None, timeout_measurements=timeout_measurements,
             input_post_ids=cycle_ids, input_path=cycle_input,
             budget_before=cycle_budget_before, budget_after=observed_cycle_budget(),
             apply_timings_ms=receipt_apply_timings,
@@ -6498,7 +6498,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             cycle_result(
                 error_kind="timeout" if exc.failure_class == "timeout" else "provider",
                 failure_category="editorial_provider", failure_code=exc.failure_class,
-                http_status=exc.http_status,
+                http_status=exc.http_status, timeout_measurements=exc.timeout_measurements,
             )
         else:
             cycle_result(

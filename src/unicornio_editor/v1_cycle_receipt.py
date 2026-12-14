@@ -489,6 +489,7 @@ def record_v1_cycle_stage(
     http_status: int | None = None, exit_code: int | None = None,
     budget_before: dict | None = None, budget_after: dict | None = None,
     apply_timings_ms: dict[int, int] | None = None,
+    timeout_measurements: dict | None = None,
 ) -> None:
     if command not in _STAGES or not invocation or not (run_id := _run_id()):
         return
@@ -510,6 +511,22 @@ def record_v1_cycle_stage(
             failure["code"] = failure_code
         if type(http_status) is int and 100 <= http_status <= 599:
             failure["http_status"] = http_status
+        if command == "editorial-generate-batch" and failure.get("code") == "timeout" and isinstance(
+            timeout_measurements, dict
+        ):
+            measures = {}
+            for name in (
+                "configured_timeout_seconds", "process_spawn_elapsed_ms",
+                "provider_call_elapsed_ms", "total_elapsed_ms",
+            ):
+                value = timeout_measurements.get(name)
+                if type(value) in (int, float) and 0 <= value <= 86_400_000:
+                    measures[name] = value
+            returncode = timeout_measurements.get("process_returncode")
+            if type(returncode) is int and -255 <= returncode <= 255:
+                measures["process_returncode"] = returncode
+            if measures:
+                failure["timeout_measurements"] = measures
         if failure:
             patch["command_failure"] = failure
     batch_id = result.get("batch_id")

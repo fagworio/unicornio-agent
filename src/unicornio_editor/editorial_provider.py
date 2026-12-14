@@ -71,6 +71,7 @@ class EditorialProviderError(RuntimeError):
         self.retry_at = retry_at
         self.resume_batch_id = resume_batch_id
         self.diagnostic: dict[str, Any] = {}
+        self.timeout_measurements: dict[str, Any] | None = None
 
 
 _RELEVANCE_SCHEMA = {
@@ -976,7 +977,7 @@ def generate_editorial_batch(
                 if http_status == 429
                 else None
             )
-            raise EditorialProviderError(
+            error = EditorialProviderError(
                 str(exc),
                 failure_class=failure_class,
                 retryable=exc.retryable,
@@ -988,7 +989,10 @@ def generate_editorial_batch(
                 ),
                 retry_at=str(backoff["not_before"]) if backoff is not None else None,
                 resume_batch_id=batch_id if http_status == 429 else None,
-            ) from exc
+            )
+            if failure_class == "timeout":
+                error.timeout_measurements = metadata
+            raise error from exc
         body = {
             "choices": [{"message": {"content": response_text}}],
             "usage": usage,

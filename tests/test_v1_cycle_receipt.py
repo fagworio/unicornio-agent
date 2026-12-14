@@ -512,3 +512,64 @@ def test_receipt_keeps_compact_partial_counts_and_redacts_media_details():
     assert "images" not in rows[2] and "private.example" not in str(rows)
     assert rows[3]["reason_code"] == "partial_resume_text_review_required"
     assert rows[3]["retry"] == {"retryable": False}
+
+
+@pytest.mark.parametrize("failure", ["timeout", "rate_limited"])
+def test_generation_provider_error_projects_only_safe_timeout_numbers(cycle, monkeypatch, capsys, failure):
+    from unicornio_editor import cli, editorial_provider
+    from unicornio_editor.ai_provider import AIProviderError
+    from unicornio_editor.config import Config
+
+    root, _, read = cycle
+    config = Config("wordpress", "https://wp.test", "/wp-json/wp/v2", editorial_provider="hermes")
+    monkeypatch.setattr(cli, "load_config", lambda: config)
+    monkeypatch.setattr(cli, "WordPressClient", lambda *_: object())
+    monkeypatch.setattr(cli, "_carregar_env_do_projeto", lambda: None)
+    monkeypatch.setattr(editorial_provider, "hermes_command_available", lambda _: True)
+    source = root / "editorial.input.json"
+    source.write_text(json.dumps({
+        "batch_id": "test-provider-receipt",
+        "posts": [{"post_id": 5, "cleaned_html": "<p>private-prose</p>"}],
+    }))
+
+    def fail(*args, **kwargs):
+        metadata = {
+            "configured_timeout_seconds": 90.0,
+            "process_spawn_elapsed_ms": "private-string",
+            "provider_call_elapsed_ms": 90012.1,
+            "process_returncode": -9,
+            "total_elapsed_ms": float("nan"),
+            "raw_stderr": "private-stderr",
+        }
+        if failure == "rate_limited":
+            metadata.update(http_status=429, retry_after_seconds=120)
+        raise AIProviderError("provider unavailable", failure_class=failure, metadata=metadata)
+
+    monkeypatch.setattr(editorial_provider, "call_hermes_oneshot", fail)
+    assert cli.main(["editorial-generate-batch", str(source), "--root", str(root)]) == 2
+    err = json.loads(capsys.readouterr().err)
+    assert err["error_code"] == failure and err["retryable"] is True
+    assert "raw_stderr" not in err and "timeout_measurements" not in err
+    before = read()["stages"][-1]
+    assert before["input_post_ids"] == [5]
+    assert cli.main(["editorial-cycle-finish", "--root", str(root), "--reason", "global_failure"]) == 0
+    report = read()
+    assert report["terminal"]["reported_reason"] == "global_failure"
+    assert report["terminal_reason"] == "global_failure"
+    event = report["stages"][-1]
+    assert event["invocation_id"] == before["invocation_id"]
+    expected = {"category": "editorial_provider", "code": failure, "exit_code": 2}
+    if failure == "timeout":
+        expected["timeout_measurements"] = {
+            "configured_timeout_seconds": 90.0,
+            "provider_call_elapsed_ms": 90012.1,
+            "process_returncode": -9,
+        }
+    else:
+        expected["http_status"] = 429
+        assert err["status_code"] == 429 and err["retry_after_seconds"] == 120
+        assert err["resume_batch_id"] == "test-provider-receipt"
+        assert (root / "work" / "editorial-provider-backoff.json").is_file()
+    assert event["command_failure"] == expected
+    assert report["ready_post_ids"] == []
+    assert "private-" not in json.dumps(report)
