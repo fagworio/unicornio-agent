@@ -451,6 +451,54 @@ def test_selection_stop_attributes_only_previously_observed_exhaustion(cycle):
     assert read()["terminal"]["diagnostic"]["resource"] == "posts_touched"
 
 
+def test_cli_receipt_observes_context_after_charging_last_output(cycle, monkeypatch):
+    from unicornio_editor import cli, config, session_budget
+
+    root, _, read = cycle
+    cfg = config.Config("wordpress", "https://wp.test", "/wp-json/wp/v2",
+                        dry_run=False, session_context_bytes_budget=100)
+    monkeypatch.setattr(config, "load_config", lambda *args, **kwargs: cfg)
+    monkeypatch.setattr(cli, "load_config", lambda *args, **kwargs: cfg)
+    monkeypatch.setattr(cli, "WordPressClient", lambda *args, **kwargs: object())
+    monkeypatch.setattr(cli, "_carregar_env_do_projeto", lambda: None)
+    monkeypatch.setattr(cli, "build_cards", lambda *args, **kwargs: {
+        "cards": [{"id": 8}], "pending_scan_complete": False, "has_more_pending": True,
+    })
+    session_budget.record_context_bytes(root, 90, cfg)
+    assert cli.main(["cards", "--compact", "--root", str(root)]) == 0
+    stage = read()["stages"][0]
+    assert stage["budget_before"]["context_bytes_used"] == 90
+    final = session_budget.status(root, cfg)
+    assert final["context_budget_exceeded"] and final["remaining_posts"] > 0
+    assert stage["budget_after"]["context_bytes_used"] == final["context_bytes_used"]
+    assert cli.main(["editorial-cycle-finish", "--reason", "budget_exhausted", "--root", str(root)]) == 0
+    terminal = read()["terminal"]
+    assert terminal["budget_after_last_command"]["context_bytes_used"] == final["context_bytes_used"]
+    assert "resource" not in terminal["diagnostic"]
+
+
+def test_budget_closure_keeps_post_output_observation_without_claiming_cause(cycle):
+    root, _, read = cycle
+    token = receipt.start_v1_cycle_stage(root, "apply-batch", input_post_ids=[1])
+    receipt.record_v1_cycle_stage(
+        root, "apply-batch", token, {"posts": [{"post_id": 1, "status": "partial"}]},
+        budget_before={"context_bytes_used": 90, "context_bytes_budget": 100,
+                       "context_budget_exceeded": False, "remaining_posts": 5},
+        budget_after={"context_bytes_used": 168, "context_bytes_budget": 100,
+                      "context_budget_exceeded": True, "remaining_posts": 5,
+                      "session_id": "never-store-this"},
+    )
+    receipt.finish_v1_cycle(root, "budget_exhausted")
+    terminal = read()["terminal"]
+    assert terminal["diagnostic"]["evidence"] == "not_recorded"
+    assert "resource" not in terminal["diagnostic"]
+    assert terminal["budget_after_last_command"] == {
+        "context_bytes_used": 168, "context_bytes_budget": 100,
+        "remaining_posts": 5, "context_budget_exceeded": True, "remaining_context_bytes": 0,
+    }
+    assert "never-store-this" not in json.dumps(terminal)
+
+
 def test_discovery_and_retained_media_refusal_are_not_apply_or_ready(cycle):
     _, event, read = cycle
     event("media-resolve-batch", {

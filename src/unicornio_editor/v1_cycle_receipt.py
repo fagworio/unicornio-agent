@@ -664,6 +664,11 @@ def finish_v1_cycle(root: Path, reason: str) -> dict:
                     elif observed_budget.get("remaining_posts") == observed_budget.get("posts_reserved_capacity_count") == 0:
                         diagnostic["resource"] = "posts_touched"
             terminal["diagnostic"] = diagnostic
+            if expected == "budget":
+                # Post-command usage is an observation, not a stop cause.
+                observed_after = _budget_snapshot(last.get("budget_after"))
+                if observed_after:
+                    terminal["budget_after_last_command"] = observed_after
         interrupted = [
             {"invocation_id": stage["invocation_id"],
              **({"batch_id": stage["batch_id"]} if "batch_id" in stage else {}),

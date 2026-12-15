@@ -6330,8 +6330,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                     "reason": preflight_reason,
                     "action": "corrija o payload/status; nenhuma vaga da sessao foi consumida",
                 }
-                cycle_result(result)
                 _record_cmd_output(args, result)
+                cycle_result(result)
                 print(json.dumps(result, ensure_ascii=False, indent=2))
                 return 0
             # Reserve capacity before entering the workflow; the callback commits
@@ -6409,8 +6409,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                     _write_audit(audit, result)
                     result = _compact_apply(result)
                 result.setdefault("session", session_budget.status(args.root, config))
-        cycle_result(result)
         _record_cmd_output(args, result)
+        cycle_result(result)
         print(json.dumps(result, ensure_ascii=False, indent=2, default=_json_default))
         if args.command == "editorial-generate-batch" and batch_id:
             complete_editorial_backoff(args.root, batch_id)
