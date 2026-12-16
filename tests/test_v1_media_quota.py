@@ -78,6 +78,15 @@ def test_listicle_floor_and_editorial_source_mentions_still_count():
     assert v1_image_quota(actual) == (602, 2)
 
 
+def test_listicle_preserves_original_246_word_floor():
+    items = "".join(
+        f"<h2>{i}. Jogo {i}</h2><p>Detalhes da obra.</p>" for i in range(1, 6)
+    )
+    # Listicles remain at max(old word band, item count), not the relaxed V1 quota.
+    assert v1_image_quota(items, title="Top 5 jogos")[1] == 5
+    assert v1_image_quota(body(1200) + items, title="Top 5 jogos")[1] == 6
+
+
 def test_exact_602_composed_words_do_not_record_a_false_complete_partial(tmp_path, monkeypatch):
     client = fixtures.FakeClient(fixtures.WorkflowTests().post())
     config = fixtures.WorkflowTests().config(False)
