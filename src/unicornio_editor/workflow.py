@@ -2553,10 +2553,13 @@ def _write_state_markers(
     # Repeat the caller's preflight at the lowest shared legacy metadata
     # writer, after payload construction and immediately before the REST call.
     assert_post_not_quarantined(root, post_id, operation="state_marker_write")
+    phase = "update_post"
     try:
         client.update_post(post_id, {"meta": state_markers})
         if state == STATE_PARTIAL:
+            phase = "readback"
             persisted = client.get_post(post_id)
+            phase = "verify_readback"
             meta = persisted.get("meta") if isinstance(persisted, dict) else {}
             expected = {
                 "_hermes_partial_kind": partial_kind,
@@ -2575,7 +2578,7 @@ def _write_state_markers(
             try:
                 append_telemetry(
                     root, "state_persist_failed",
-                    post_id=post_id, state=state,
+                    post_id=post_id, state=state, phase=phase,
                     error=str(exc)[:200], critical=critical,
                 )
             except Exception:  # noqa: BLE001 - telemetria jamais derruba o fluxo

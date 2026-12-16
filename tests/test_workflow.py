@@ -3850,6 +3850,42 @@ class WorkflowTests(unittest.TestCase):
             summary = read_telemetry_summary(root)
             self.assertEqual(summary["by_event"].get("state_persist_failed"), 1)
 
+    def test_partial_state_persist_failure_distinguishes_post_readback_and_mismatch(self):
+        from unicornio_editor.workflow import _write_state_markers
+
+        for phase, update_error, readback_error in (
+            ("update_post", TimeoutError("The read operation timed out"), None),
+            ("readback", None, TimeoutError("The read operation timed out")),
+            ("verify_readback", None, None),
+        ):
+            with self.subTest(phase=phase), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                client = FakeClient(self.post())
+                # An empty readback proves the metadata comparison failed, not a transport error.
+                with (
+                    mock.patch.object(client, "update_post", side_effect=update_error) as update,
+                    mock.patch.object(client, "get_post", return_value={"meta": {}},
+                                      side_effect=readback_error) as readback,
+                    mock.patch("unicornio_editor.workflow.append_telemetry") as telemetry,
+                ):
+                    ok = _write_state_markers(
+                        client, self.config(False), 42, "partial", root=root,
+                        partial_kind="media", partial_required=2, partial_completed=0,
+                        partial_missing=2, processing_passes=6, no_progress_attempts=0,
+                    )
+
+                self.assertFalse(ok)
+                update.assert_called_once()
+                if phase == "update_post":
+                    readback.assert_not_called()
+                else:
+                    readback.assert_called_once_with(42)
+                telemetry.assert_called_once()
+                self.assertEqual(telemetry.call_args.args, (root, "state_persist_failed"))
+                self.assertEqual(telemetry.call_args.kwargs["phase"], phase)
+                if phase in {"update_post", "readback"}:
+                    self.assertEqual(telemetry.call_args.kwargs["error"], "The read operation timed out")
+
     def test_discard_de_awaiting_human_volta_status_para_pending(self):
         """Fase 16: o post descartado sai da fila HUMANA.
 
