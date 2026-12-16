@@ -539,7 +539,7 @@ class BatchContextTests(unittest.TestCase):
             self.assertTrue(request["featured_required"])
             self.assertEqual(request["needed"], 3)
 
-    def test_long_normal_article_requests_six_inline_plus_featured(self):
+    def test_long_normal_article_requests_four_inline_plus_featured(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             batch_id = "batch-long-media-count"
@@ -565,11 +565,11 @@ class BatchContextTests(unittest.TestCase):
             result = build_media_resolve_batch_input(editorial, root)
 
             request = result["posts"][0]
-            self.assertEqual(request["required_inline_images"], 6)
-            self.assertEqual(request["inline_deficit"], 6)
-            self.assertEqual(request["needed"], 7)
+            self.assertEqual(request["required_inline_images"], 4)
+            self.assertEqual(request["inline_deficit"], 4)
+            self.assertEqual(request["needed"], 5)
             normalized = load_media_resolve_batch(Path(result["path"]))
-            self.assertEqual(normalized["posts"][0]["needed"], 7)
+            self.assertEqual(normalized["posts"][0]["needed"], 5)
 
     def test_listicle_media_request_scales_past_seven_and_binds_each_heading(self):
         with tempfile.TemporaryDirectory() as directory:

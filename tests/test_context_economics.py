@@ -1040,9 +1040,9 @@ class MediaValidateCompactTests(unittest.TestCase):
             },
             audit="work/media-validate/1.json",
         )
-        self.assertEqual(resultado["capacity"]["required"], 4)  # 700 palavras
+        self.assertEqual(resultado["capacity"]["required"], 2)  # 700 palavras
         self.assertEqual(resultado["capacity"]["valid"], 1)     # 2 itens, 1 rejeitado
-        self.assertEqual(resultado["capacity"]["missing"], 3)
+        self.assertEqual(resultado["capacity"]["missing"], 1)
         self.assertEqual(resultado["rejected"], [{"index": 1, "reason": "duplicado"}])
         self.assertEqual(resultado["featured"]["status"], "passed")
         self.assertNotIn("candidates", resultado["featured"])

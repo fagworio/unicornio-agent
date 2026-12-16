@@ -98,9 +98,9 @@ def test_mixed_retains_good_siblings_and_uses_revised_layout_for_deficit(case):
         return build_media_resolve_batch_input({
             "batch_id": batch_id, "results": [{"post_id": 42, "status": "ok", "editorial": revised}],
         }, root)["posts"][0]
-    assert prepare_media()["inline_deficit"] == 3
+    assert prepare_media()["inline_deficit"] == 1
     del client.assets[101]
-    assert prepare_media()["inline_deficit"] == 4
+    assert prepare_media()["inline_deficit"] == 2
     binaries["https://wp.test/102.webp"] = b"bytes changed after approval"
     assert prepare_media()["existing_media_ids"] == [103]
     changed_subject = {**revised, "game_name": "Another Game"}
@@ -154,7 +154,7 @@ def partial_cover_case(case):
     config = replace(config, v1_original_cover_only=True, media_source_policy="credit_only")
     post["meta"]["_hermes_state"] = "partial"
     post["featured_media"] = 7
-    editorial["cleaned_html"] = "".join(f"<p>{'videogame ' * 30}</p>" for _ in range(22))
+    editorial["cleaned_html"] = "".join(f"<p>{'videogame ' * 30}</p>" for _ in range(36))
     progress = wf._V1MediaProgress(client, config, root, post, editorial, None)
     rows = [
         {**staged(media_id, progress), "paragraph_index": slot}
@@ -415,7 +415,7 @@ def test_partial_media_only_inherits_verified_identity_when_model_omits_seo(part
     request = build_media_resolve_batch_input(
         {"batch_id": "media-identity", "results": [item]}, root,
     )["posts"][0]
-    assert request["inline_deficit"] == 2
+    assert request["inline_deficit"] == 0
     assert set(request["existing_media_ids"]) == {101, 102, 103, 104}
     resolved = resolve_batch_editorial_defaults(client, {"items": [item]}, root=root, config=config)["items"][0]
     assert set(row["media_id"] for row in resolved["partial_resume"]) == {101, 102, 103, 104}
@@ -499,8 +499,8 @@ def test_partial_prepare_recovers_after_transient_retained_read_without_replacin
     [request] = build_media_resolve_batch_input({
         "batch_id": "resume-read-restored", "results": [outcome],
     }, root)["posts"]
-    assert request["inline_deficit"] == 2
-    assert request["needed"] == 2 + int(request["featured_required"])
+    assert request["inline_deficit"] == 0
+    assert request["needed"] == int(request["featured_required"])
     assert set(request["existing_media_ids"]) == {101, 102, 103, 104}
     [assembled] = resolve_batch_editorial_defaults(
         client, {"items": [outcome]}, root=root, config=config,
@@ -574,3 +574,24 @@ def test_classic_partial_with_bad_bound_text_requests_review_and_keeps_checkpoin
         wf.apply_editorial(client, config, root, 42, invalid)
     assert (checkpoint.read_bytes(), draft.read_bytes()) == contents
     assert not client.updated
+
+
+@pytest.mark.parametrize(("paragraphs", "accepted", "minimum"), [
+    (24, (101, 102, 103), 2),
+    (36, (101, 102, 103, 104, 105), 4),
+])
+def test_lower_quota_does_not_truncate_verified_media_that_fits(case, paragraphs, accepted, minimum):
+    client, config, root, post, editorial, staged, _ = case
+    body = article().split("</p>")[:paragraphs]
+    editorial = {**editorial, "cleaned_html": "</p>".join(body) + "</p>"}
+    progress = wf._V1MediaProgress(client, config, root, post, editorial, None)
+    for media_id in accepted:
+        staged(media_id, progress)
+    snapshot = wf.verified_v1_media_progress(client, config, root, post)
+    retained, _ = wf.place_v1_retained_media(
+        snapshot, editorial, title=wf._post_title(post), categories=(),
+    )
+    assert [row["media_id"] for row in retained] == list(accepted)
+    assert len({row["paragraph_index"] for row in retained}) == len(accepted)
+    projection, _ = wf._reconcile_partial_media(editorial["cleaned_html"], wf._post_title(post), set(), retained)
+    assert (projection["required"], projection["missing"]) == (minimum, 0)

@@ -2202,14 +2202,14 @@ def test_rejected_media_candidate_is_replaced_before_ready_readback(wordpress_e2
 def test_v1_mixed_rework_retains_three_attachments_and_sibling_reaches_ready(wordpress_e2e_case, monkeypatch):
     _v1_mixed_rework_resume(
         wordpress_e2e_case, monkeypatch, fixture_prefix="v1_mixed_progress",
-        required=6, retained_inline=3, paragraphs=36, observation="v1_mixed_media_progress",
+        required=4, retained_inline=3, paragraphs=36, observation="v1_mixed_media_progress",
     )
 
 
 def test_v1_mixed_rework_retains_two_attachments_and_sibling_reaches_ready(wordpress_e2e_case, monkeypatch):
     _v1_mixed_rework_resume(
         wordpress_e2e_case, monkeypatch, fixture_prefix="v1_mixed_progress_four",
-        required=4, retained_inline=2, paragraphs=24, observation="v1_mixed_media_progress_four",
+        required=4, retained_inline=2, paragraphs=36, observation="v1_mixed_media_progress_four",
     )
 
 
@@ -2217,27 +2217,27 @@ def test_v1_partial_cover_receipt_keeps_verified_legacy_inline(wordpress_e2e_cas
     scenario = "v1_partial_cover_receipt_keeps_verified_legacy_inline"
     _v1_mixed_rework_resume(
         wordpress_e2e_case, monkeypatch, fixture_prefix=scenario,
-        required=4, retained_inline=3, paragraphs=24, observation=scenario, cover_shadow=True,
+        required=4, retained_inline=3, paragraphs=36, observation=scenario, cover_shadow=True,
     )
 
 
-def test_v1_partial_subject_default_reuses_four_and_reaches_ready(wordpress_e2e_case, monkeypatch):
+def test_v1_partial_subject_default_reuses_three_and_reaches_ready(wordpress_e2e_case, monkeypatch):
     scenario = "v1_partial_subject_default"
     _v1_mixed_rework_resume(
         wordpress_e2e_case, monkeypatch, fixture_prefix=scenario,
-        required=6, retained_inline=4, paragraphs=36, observation=scenario,
+        required=4, retained_inline=3, paragraphs=36, observation=scenario,
         cover_shadow=True, resume_identity=True,
     )
 
 
-def test_v1_media_retry_fills_one_of_six_without_reuploading_approved_media(
+def test_v1_media_retry_fills_one_of_four_without_reuploading_approved_media(
     wordpress_e2e_case, monkeypatch,
 ):
     """116451-shaped retry: the only missing slot is filled on an isolated WordPress."""
-    scenario = "v1_media_retry_five_to_six"
+    scenario = "v1_media_retry_three_to_four"
     _v1_mixed_rework_resume(
         wordpress_e2e_case, monkeypatch, fixture_prefix=scenario,
-        required=6, retained_inline=5, paragraphs=36, observation=scenario,
+        required=4, retained_inline=3, paragraphs=36, observation=scenario,
         supplemental_search=True,
     )
 
@@ -2246,7 +2246,7 @@ def test_v1_media_retry_recovers_after_final_candidate_failure(wordpress_e2e_cas
     scenario = "v1_media_retry_after_validation"
     _v1_mixed_rework_resume(
         wordpress_e2e_case, monkeypatch, fixture_prefix=scenario,
-        required=6, retained_inline=5, paragraphs=36, observation=scenario,
+        required=4, retained_inline=3, paragraphs=36, observation=scenario,
         supplemental_search=True, post_validation_search=True,
     )
 
@@ -2254,7 +2254,7 @@ def test_v1_media_retry_recovers_after_final_candidate_failure(wordpress_e2e_cas
 def test_v1_stale_partial_quota_recomputes_two_of_four_and_reaches_ready(wordpress_e2e_case, monkeypatch):
     _v1_mixed_rework_resume(
         wordpress_e2e_case, monkeypatch, fixture_prefix="v1_stale_partial_quota",
-        required=4, retained_inline=2, paragraphs=24, observation="v1_stale_partial_quota",
+        required=4, retained_inline=2, paragraphs=36, observation="v1_stale_partial_quota",
         stale_partial_quota=True,
     )
 
@@ -2263,8 +2263,24 @@ def test_v1_text_rework_with_complete_media_keeps_all_attachments(wordpress_e2e_
     scenario = "v1_text_rework_complete_media"
     _v1_mixed_rework_resume(
         wordpress_e2e_case, monkeypatch, fixture_prefix=scenario,
-        required=4, retained_inline=4, paragraphs=24, observation=scenario,
+        required=4, retained_inline=4, paragraphs=36, observation=scenario,
         complete_text_rework=True,
+    )
+
+
+def test_v1_relaxed_quota_keeps_legacy_three_of_four(wordpress_e2e_case, monkeypatch):
+    scenario = "v1_relaxed_quota_3_of_4"
+    _v1_mixed_rework_resume(
+        wordpress_e2e_case, monkeypatch, fixture_prefix=scenario, required=2,
+        retained_inline=3, paragraphs=24, observation=scenario, legacy_required=4,
+    )
+
+
+def test_v1_relaxed_quota_keeps_legacy_five_of_six(wordpress_e2e_case, monkeypatch):
+    scenario = "v1_relaxed_quota_5_of_6"
+    _v1_mixed_rework_resume(
+        wordpress_e2e_case, monkeypatch, fixture_prefix=scenario, required=4,
+        retained_inline=5, paragraphs=36, observation=scenario, legacy_required=6,
     )
 
 
@@ -2272,6 +2288,7 @@ def _v1_mixed_rework_resume(
     case, monkeypatch, *, fixture_prefix, required, retained_inline, paragraphs, observation,
     cover_shadow=False, stale_partial_quota=False, padded_revised_seo=False, resume_identity=False,
     supplemental_search=False, post_validation_search=False, complete_text_rework=False,
+    legacy_required=None,
 ):
     """Real WP writes and readback; local deterministic image and video evidence."""
     from dataclasses import replace
@@ -2327,11 +2344,11 @@ def _v1_mixed_rework_resume(
                 "<p>Vale ressaltar que Hollow Knight Silksong expande a exploração de Pharloom.</p>"
                 "<h2>Corredores de Pharloom</h2>" + first["cleaned_html"]
             )
-        from unicornio_editor.content_quality import minimum_image_count, word_count
+        from unicornio_editor.checklist import v1_image_quota
 
-        assert minimum_image_count(word_count(first["cleaned_html"])) == required
-        deficit = required - retained_inline
-        genuine_media_partial = supplemental_search or stale_partial_quota
+        assert v1_image_quota(first["cleaned_html"])[1] == required
+        deficit = max(0, required - retained_inline)
+        genuine_media_partial = supplemental_search or stale_partial_quota or legacy_required is not None
         # Keep the imported cover and retry candidates distinct from the seeded inline assets.
         cover_index = 16 if resume_identity or retained_inline >= 4 else 13
         retry_index = max(14, 10 + retained_inline)
@@ -2384,6 +2401,16 @@ def _v1_mixed_rework_resume(
 
         if not genuine_media_partial and not complete_text_rework:
             monkeypatch.setattr(workflow, "run_pre_publish_checklist", first_pass_with_trailer_hold)
+        # Only the seed uses the previous policy, with the real WordPress write,
+        # media pipeline and checklist. Resume below uses the deployed 2/2/4 path.
+        if legacy_required is not None:
+            from unicornio_editor import checklist as quota_module
+            original_quota = quota_module._required_image_count
+
+            def before_upgrade(words, *, title, content, **kwargs):
+                return original_quota(words, title=title, content=content)
+
+            monkeypatch.setattr(quota_module, "_required_image_count", before_upgrade)
         first_result, sibling_result = batch(
             "mixed-first",
             (first_id, {**first, "media_plan": plan_normal_media_insertions(
@@ -2393,6 +2420,8 @@ def _v1_mixed_rework_resume(
                 sibling["cleaned_html"], [plan(17), plan(18)]
             ) + [plan(19, True)]}),
         )
+        if legacy_required is not None:
+            monkeypatch.setattr(quota_module, "_required_image_count", original_quota)
         assert first_result["status"] == ("partial" if genuine_media_partial else "needs_rework"), first_result
         assert sibling_result["status"] == "ready", sibling_result
         if complete_text_rework:
@@ -2407,7 +2436,7 @@ def _v1_mixed_rework_resume(
         saved_manifest = json.loads(receipt_path.read_text())
         if genuine_media_partial:
             assert (saved_manifest["required"], saved_manifest["completed"], saved_manifest["missing"]) == (
-                required, retained_inline, deficit,
+                legacy_required or required, retained_inline, (legacy_required or required) - retained_inline,
             )
             assert len(saved_manifest["accepted_media"]) == retained_inline
             assert saved_manifest["featured"]["status"] == "valid"
@@ -2480,6 +2509,38 @@ def _v1_mixed_rework_resume(
             assert case.client.get_post(first_id)["meta"]["_hermes_media_completed"] == media_before
             assert len(uploads) == uploads_before
             revised = {**first, "cleaned_html": None, "seo": None}
+        if legacy_required is not None:
+            from unicornio_editor.manifest import manifest_matches, parse_manifest
+
+            generation = {"batch_id": "mixed-resume", "results": [{
+                "post_id": first_id, "status": "ok", "editorial": revised,
+            }]}
+            assert build_media_resolve_batch_input(generation, case.root)["status"] == "not_required"
+            assembled = resolve_batch_editorial_defaults(case.client, {
+                "batch_id": "mixed-resume", "schema_version": 1,
+                "items": [{"post_id": first_id, "editorial": revised}],
+            }, root=case.root, config=config)["items"]
+            result = batch("mixed-resume", assembled_items=assembled)[0]
+            assert result["status"] == "ready", result
+            final = case.client.get_post(first_id)
+            urls = [row["src"] for row in iter_content_images(final["content"]["raw"])]
+            assert len(urls) == len(set(urls)) == retained_inline
+            assert set(urls) == {row["media_url"] for row in saved_rows}
+            assert final["featured_media"] == saved_manifest["featured"]["media_id"]
+            meta = final["meta"]
+            assert final["status"] == "pending" and meta["_hermes_state"] == "ready"
+            assert manifest_matches(final, parse_manifest(meta["_hermes_ready_manifest"]),
+                                    meta["_hermes_ready_hash"], policy_version=config.policy_version)
+            assert batch("mixed-resume", assembled_items=assembled)[0]["status"] == "noop"
+            assert len(uploads) == uploads_before
+            assert {url: source_downloads.count(url) for url in old_downloads} == old_downloads
+            assert {digest: source.vision_pixel_hashes.count(digest) for digest in retained.values()} == prior_calls
+            case.observations.append({
+                "scenario": observation, "post_id": first_id, "sibling_id": sibling_id,
+                "legacy_required": legacy_required, "derived_quota": required,
+                "inline_final": len(urls), "uploads_in_retry": 0, "ready": True,
+            })
+            return
         if complete_text_rework:
             from unicornio_editor.batch import prevalidate_batch_editorial_prose
             from unicornio_editor.manifest import manifest_matches, parse_manifest
@@ -2682,7 +2743,7 @@ def test_v1_three_to_four_ready_then_reconciles_divergent_publish_readback(
     scenario = "v1_three_to_four_publisher_reconciliation"
     _v1_mixed_rework_resume(
         case, monkeypatch, fixture_prefix=scenario, required=4, retained_inline=3,
-        paragraphs=24, observation=scenario, padded_revised_seo=True,
+        paragraphs=36, observation=scenario, padded_revised_seo=True,
     )
     post_id = case.post_id(f"{scenario}_first")
     get_post = case.client.get_post
