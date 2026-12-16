@@ -94,7 +94,7 @@ def test_retained_slots_disable_structural_rewrite_even_if_requested():
 
 @pytest.mark.parametrize(("bad_html", "code"), [
     (SHORT, "insufficient_substantive_paragraphs"),
-    (("<p>" + " ".join([SENTENCE.rstrip(".")] * 4) + ".</p>") * 9, "insufficient_paragraph_slots"),
+    (("<p>" + " ".join([SENTENCE.rstrip(".")] * 6) + ".</p>") * 9, "insufficient_paragraph_slots"),
 ])
 def test_generated_layout_blocks_only_bad_post_before_search(tmp_path, bad_html, code):
     config = Config("wordpress", "http://wp.test", "/wp-json/wp/v2", v1_original_cover_only=True)
@@ -161,7 +161,7 @@ def test_preflight_allows_the_same_conservative_normalization_as_merge(tmp_path)
     }}
     media = build_media_resolve_batch_input({"batch_id": batch_id, "results": [item]}, tmp_path)
     assert media["status"] == "required"
-    assert media["posts"][0]["inline_deficit"] == 4
+    assert media["posts"][0]["inline_deficit"] == 2
     assert not media.get("blocked_posts")
     # Preflight predicts the safe change but never overwrites the signed model
     # result; the merge still rechecks and binds the actual change to WP.

@@ -118,7 +118,7 @@ def required_image_count_for_content(content: str, *, title: str = "") -> int:
 
 
 def v1_image_quota(content: str, *, title: str = "") -> tuple[int, int]:
-    """Return (editorial words, required inline images) before or after composing V1.
+    """Return (editorial words, required inline images) under V1's 2/2/4 rule.
 
     Count current article copy, not the canonical footer or media presentation
     added by the builder. Use raw WordPress HTML on readback, not a saved draft:
@@ -151,20 +151,24 @@ def v1_image_quota(content: str, *, title: str = "") -> tuple[int, int]:
     body = re.sub(r"<p\b([^>]*)>.*?</p\s*>", without_credit, body,
                   flags=re.IGNORECASE | re.DOTALL)
     words = word_count(body)
-    return words, _required_image_count(words, title=title, content=structure)
+    return words, _required_image_count(words, title=title, content=structure, v1_article_quota=True)
 
 
-def _required_image_count(words: int, *, title: str, content: str) -> int:
-    """Minimum body images for the post.
+def _required_image_count(
+    words: int, *, title: str, content: str, v1_article_quota: bool = False,
+) -> int:
+    """Keep legacy/listicle minima; use 2/2/4 only for ordinary V1 posts.
 
-    Plain articles follow the 2/4/6 SEO rule (by word count). Listicles must
-    satisfy both the word-count minimum and one image per numbered item.
+    Other callers retain the original 2/4/6 contract. A detected listicle
+    always retains its existing word-count floor and per-item minimum.
     """
     from .list_quality import detect_list_format
 
     promised = detect_list_format(title or "", content or "")
     if promised is not None:
         return max(minimum_image_count(words), promised)
+    if v1_article_quota:
+        return 2 if words <= 1000 else 4
     return minimum_image_count(words)
 
 

@@ -35,8 +35,10 @@ legal. A decisão de uso pertence ao operador/editor.
 
 ## Requisitos editoriais e técnicos preservados
 
-- Mínimo editorial de imagens: 2 até 600 palavras, 4 até 1.000, 6 acima;
-  listicle exige uma imagem inline distinta por item, com mínimo de 2. A
+- Para artigos comuns no V1, o mínimo inline é 2 até 600 palavras,
+  2 de 601 a 1.000 e 4 acima; listicles conservam 2/4/6 por palavras e
+  pelo menos uma imagem inline distinta por item, prevalecendo o maior mínimo.
+  Os demais caminhos mantêm seu contrato anterior. A
   featured não entra na contagem. Waivers existentes permanecem sujeitos aos
   gates já implementados.
 - A busca deve ser honesta. Não declare estratégia esgotada quando houver

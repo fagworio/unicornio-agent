@@ -293,9 +293,9 @@ verificação da página de origem, relevância e pHash sem nova inferência do
 modelo. Gera um plano compacto e, quando necessário, `vision.input.json` para a
 única etapa multimodal seguinte.
 
-No V1, o mínimo de imagens é calculado a partir do texto editorial atual (2
-até 600 palavras, 4 de 601 a 1.000, 6 acima de 1.000; listicles também precisam
-de uma imagem por item). CTA/Fonte canônicos, créditos de mídia, legendas e
+No V1, artigos comuns exigem 2 imagens inline até 600 palavras,
+2 de 601 a 1.000 e 4 acima de 1.000. Listicles mantêm a regra antiga
+2/4/6 por palavras e uma imagem por item, valendo o maior mínimo. CTA/Fonte canônicos, créditos de mídia, legendas e
 embeds não mudam essa faixa. Planejamento, retry e checklist usam o mesmo
 cálculo; o Publisher revalida o HTML atual do WordPress quando a assinatura
 READY diverge, sem substituir pelo rascunho anterior.

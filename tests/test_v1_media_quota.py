@@ -41,8 +41,8 @@ def payload(words=599):
     return {**editorial, "cleaned_html": body(words) + figures}
 
 
-@pytest.mark.parametrize(("words", "required"), [(599, 2), (600, 2), (601, 4), (602, 4),
-                                                   (999, 4), (1000, 4), (1001, 6)])
+@pytest.mark.parametrize(("words", "required"), [(599, 2), (600, 2), (601, 2), (602, 2),
+                                                   (999, 2), (1000, 2), (1001, 4)])
 def test_article_bands_are_unchanged_by_generated_media_chrome(words, required):
     original = body(words)
     native_caption = (
@@ -75,7 +75,16 @@ def test_listicle_floor_and_editorial_source_mentions_still_count():
     assert v1_image_quota(rendered, title="Top 5 jogos") == (word_count(items), 5)
     # A normal editorial paragraph is not stripped by a similar CSS class.
     actual = body(599) + '<p class="not-image-credit">Relato de campo.</p>'
-    assert v1_image_quota(actual) == (602, 4)
+    assert v1_image_quota(actual) == (602, 2)
+
+
+def test_listicle_preserves_original_246_word_floor():
+    items = "".join(
+        f"<h2>{i}. Jogo {i}</h2><p>Detalhes da obra.</p>" for i in range(1, 6)
+    )
+    # Listicles remain at max(old word band, item count), not the relaxed V1 quota.
+    assert v1_image_quota(items, title="Top 5 jogos")[1] == 5
+    assert v1_image_quota(body(1200) + items, title="Top 5 jogos")[1] == 6
 
 
 def test_exact_602_composed_words_do_not_record_a_false_complete_partial(tmp_path, monkeypatch):
@@ -94,7 +103,7 @@ def test_exact_602_composed_words_do_not_record_a_false_complete_partial(tmp_pat
     if result.get("status") == "partial":
         assert (result["partial"]["required"], result["partial"]["completed"], result["partial"]["missing"]) == (2, 2, 0)
         gate = next(item for item in result["checklist"]["items"] if item["name"] == "imagens_no_corpo")
-        assert "602 palavras exigem >= 4" in gate["detail"]
+        assert "602 palavras exigem >= 2" in gate["detail"]
     assert result["status"] == "ready", result["checklist"]
 
 
@@ -138,18 +147,18 @@ def test_stale_ready_rechecks_live_substantive_words_not_older_editorial(tmp_pat
     applied = workflow.apply_editorial(client, config, tmp_path, 42, editorial)
     assert applied["status"] == "ready", applied["checklist"]
     post = client.get_post(42)
-    post["content"]["raw"] = post["content"]["raw"].replace(body(599), body(602), 1)
+    post["content"]["raw"] = post["content"]["raw"].replace(body(599), body(1002), 1)
     result = workflow.publish_post(client, replace(config, publish_enabled=True), tmp_path, 42)
     assert result["status"] == "blocked"
     gate = next(item for item in result["checklist"]["items"] if item["name"] == "imagens_no_corpo")
     assert gate["status"] == "fail"
-    assert "602 palavras exigem >= 4" in gate["detail"]
+    assert "1002 palavras exigem >= 4" in gate["detail"]
     assert not any(payload.get("status") == "publish" for _, payload in client.updated)
 
 
 def test_stale_partial_quota_does_not_override_retained_coverage(tmp_path):
-    editorial = payload(602)
-    html = body(602)
+    editorial = payload(1002)
+    html = body(1002)
     editorial["cleaned_html"] = html
     retained = [
         {"media_id": media_id, "media_url": f"https://wp.test/{media_id}.webp",

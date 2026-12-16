@@ -818,7 +818,15 @@ def place_v1_retained_media(
     if retained and not is_list and len(game_names) <= 1:
         entities = extract_entities(title=title, content_html=body, game_name=editorial.get("game_name"))
         required = _images_summary(body, title, entities)["missing"]
-        retained = retained[:required]
+        if len(retained) > required:
+            try:
+                # The quota is a minimum. A lower quota must not discard
+                # verified progress when all retained images still fit.
+                return plan_normal_media_insertions(body, retained), featured
+            except MediaInsertionError:
+                # Keep the existing layout-constrained fallback; surplus
+                # attachments are not deleted or replaced.
+                retained = retained[:required]
         # Reserve the current edition's full quota if its layout allows it so
         # retained assets do not occupy slots required by new candidates.
         try:

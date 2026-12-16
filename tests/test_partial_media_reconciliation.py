@@ -6,7 +6,7 @@ from unicornio_editor.workflow import _reconcile_partial_media, build_cards
 
 
 def _four_image_article():
-    body = " ".join(["Control Resonant explica os detalhes do jogo."] * 120)
+    body = " ".join(["Control Resonant explica os detalhes do jogo."] * 150)
     images = "".join(
         f'[caption] <img src="https://wp.test/{i}.webp" alt="Control Resonant imagem {i}" width="800" height="450" /> Crédito: Teste. Control Resonant. [/caption]'
         for i in range(4)

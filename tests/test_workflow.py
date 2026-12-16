@@ -2598,12 +2598,7 @@ class WorkflowTests(unittest.TestCase):
 
     def test_prepare_and_apply_batch_reuse_verified_partial_slots(self):
         self._assert_prepare_and_apply_batch_reuse_verified_partial_slots(
-            paragraphs=12, required=4, retained_slots=((1, 101), (7, 102)),
-        )
-
-    def test_prepare_and_apply_batch_completes_six_with_only_two_new_images(self):
-        self._assert_prepare_and_apply_batch_reuse_verified_partial_slots(
-            paragraphs=20, required=6, retained_slots=((1, 101), (4, 105), (7, 102), (10, 106)),
+            paragraphs=20, required=4, retained_slots=((1, 101), (7, 102)),
         )
 
     def _assert_prepare_and_apply_batch_reuse_verified_partial_slots(
@@ -2841,7 +2836,7 @@ class WorkflowTests(unittest.TestCase):
         ).strip()
         story = editorial_payload()
         original_figure = story["cleaned_html"].split("</p>", 1)[1].split("</figure>", 1)[0] + "</figure>"
-        story["cleaned_html"] = "<h2>Detalhes</h2>" + f"<p>{paragraph}</p>" * 12 + original_figure
+        story["cleaned_html"] = "<h2>Detalhes</h2>" + f"<p>{paragraph}</p>" * 20 + original_figure
         accepted = [{
             "status": "accepted", "paragraph_index": 1, "media_id": 101,
             "media_url": "https://wp.test/videogame-retido.webp",
