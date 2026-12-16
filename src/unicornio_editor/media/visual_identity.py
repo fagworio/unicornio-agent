@@ -107,5 +107,8 @@ def verify_candidate_identity(
         if decision in {"SAME_IMAGE", "SAME_ART_CROP"}:
             return identity, VisualIdentityDecision(decision, True, ref_id, "gpt_visual_comparison", tuple(comparisons))
         if decision != "DIFFERENT":
-            return identity, VisualIdentityDecision("UNVERIFIED", False, ref_id, "visual_comparison_inconclusive", tuple(comparisons))
+            reason = "visual_comparison_inconclusive"
+            if cached.get("reason") == "visual_comparison_deadline_reached":
+                reason = "visual_comparison_deadline_reached"
+            return identity, VisualIdentityDecision("UNVERIFIED", False, ref_id, reason, tuple(comparisons))
     return identity, VisualIdentityDecision("DIFFERENT", True, reason="all_baselines_different", comparisons=tuple(comparisons))

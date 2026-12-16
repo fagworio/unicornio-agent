@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
 from PIL import Image
 
 from unicornio_editor.config import Config
@@ -173,3 +174,54 @@ def test_default_budget_covers_featured_plus_six_inline_pairs(monkeypatch, tmp_p
         baseline.append(identity.to_dict() | {"media_id": index, "local_path": str(path)})
     assert budget == [21]
     assert len(calls) == 21
+
+
+@pytest.mark.parametrize("low_elapsed", [1.0, 2.0, 3.0])
+def test_visual_comparison_uses_only_remaining_media_time(monkeypatch, tmp_path, low_elapsed):
+    import unicornio_editor.media.vision_gate as gate
+    from unicornio_editor.apply_budget import ApplyBudget, current_apply_budget
+
+    base = _image(tmp_path / "deadline-base.webp", "red")
+    candidate = _image(tmp_path / "deadline-candidate.webp", "blue")
+    baseline = fingerprint_path(base).to_dict() | {"media_id": 1, "phash": "", "local_path": str(base)}
+    config = Config(
+        "x", "https://example.test", "https://example.test/wp-json/wp/v2",
+        vision_enabled=True, vision_api_key="test",
+    )
+    now = [100.0]
+    calls = []
+
+    def provider(**kwargs):
+        calls.append((kwargs["detail"], kwargs["timeout"]))
+        if kwargs["detail"] == "high":
+            return VisualComparison("DIFFERENT", 0.99, "1", "2", "different")
+        now[0] += low_elapsed
+        return VisualComparison("UNCERTAIN", 0.5, "1", "2", "inconclusive")
+
+    monkeypatch.setattr(gate.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(gate, "_call_visual_comparison", provider)
+    call_budget = [0]
+    budget = ApplyBudget(batch_deadline=137.0, http_timeout=15.0)
+    assert budget.media_deadline() == 102.0
+    token = current_apply_budget.set(budget)
+    try:
+        _, decision = verify_candidate_identity(
+            candidate, candidate_id="2", baseline=[baseline], config=config, root=tmp_path,
+            comparison_budget=call_budget,
+        )
+    finally:
+        current_apply_budget.reset(token)
+
+    cached = get_cached_visual_comparison(tmp_path, baseline["sha256"], fingerprint_path(candidate).sha256)
+    if low_elapsed < 2.0:
+        assert calls == [("low", 2.0), ("high", 1.0)]
+        assert call_budget == [2]
+        assert decision.verified and decision.decision == "DIFFERENT"
+        assert cached and cached["decision"] == "DIFFERENT"
+    else:
+        assert calls == [("low", 2.0)]
+        assert call_budget == [1]
+        assert (decision.decision, decision.verified, decision.reason) == (
+            "UNVERIFIED", False, "visual_comparison_deadline_reached",
+        )
+        assert cached is None

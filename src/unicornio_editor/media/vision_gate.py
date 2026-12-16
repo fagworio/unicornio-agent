@@ -667,7 +667,15 @@ def compare_visual_assets(
     API/JSON failures are represented as ``ERROR`` so callers cannot mistake a
     technical failure for proof that assets are distinct.
     """
+    from ..apply_budget import ApplyDeferred, current_apply_budget
+
+    budget = current_apply_budget.get()
+
     def call(detail: str) -> VisualComparison:
+        try:
+            call_timeout = budget.media_timeout(timeout, "visual_comparison") if budget is not None else timeout
+        except ApplyDeferred:
+            return VisualComparison("ERROR", 0.0, reference_id, candidate_id, "visual_comparison_deadline_reached")
         if call_budget is not None:
             if max_calls is not None and call_budget[0] >= max_calls:
                 return VisualComparison("ERROR", 0.0, reference_id, candidate_id, "visual_comparison_budget_exhausted")
@@ -675,7 +683,7 @@ def compare_visual_assets(
         return _call_visual_comparison(
             reference_image=reference_image, candidate_image=candidate_image,
             reference_id=reference_id, candidate_id=candidate_id, api_key=api_key,
-            base_url=base_url, model=model, detail=detail, timeout=timeout, root=root,
+            base_url=base_url, model=model, detail=detail, timeout=call_timeout, root=root,
         )
     try:
         result = call("low")
