@@ -2333,7 +2333,7 @@ def _v1_mixed_rework_resume(
             "armadilhas, abrir caminhos alternativos e entender como os inimigos protegem cada passagem.</p>"
             for number in range(1, paragraphs + 1)
         )
-        if supplemental_search or stale_partial_quota:
+        if supplemental_search or stale_partial_quota or legacy_required is not None:
             # A media-only retry cannot repair the bound prose. Start these
             # fixtures with a real heading and keep the missing media unchanged.
             lead_end = first["cleaned_html"].index("</p>") + len("</p>")
@@ -2498,7 +2498,7 @@ def _v1_mixed_rework_resume(
             **first, "cleaned_html": "<p>Uma rota revisada pelo reino de Pharloom.</p>" + first["cleaned_html"],
         }
         prepared = prepare_batch(case.client, config, case.root, [first_id], batch_id="mixed-resume")
-        assert prepared["prepared"] == 1, prepared
+        assert prepared["prepared"] == 1, prepared["items"]
         if resume_identity:
             changed = {**first, "seo": {**first["seo"], "focus_keyword": "Pharloom"}}
             checkpoint_before = receipt_path.read_bytes()
