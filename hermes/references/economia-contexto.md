@@ -2,8 +2,8 @@
 
 > Referência do SKILL `unicorniohater-editor`. Aqui ficam os DETALHES dos
 > comandos criados para cortar contexto sem afrouxar nenhum gate de qualidade
-> (proveniência, subject, pHash, visão, 2/4/6, checklist e manifest continuam
-> exatamente os mesmos). O QUE o agente precisa a cada execução está no SKILL.md.
+> (proveniência, subject, pHash, visão, cota conforme checklist e manifesto).
+> O QUE o agente precisa a cada execução está no SKILL.md.
 
 ## Por que isto existe
 

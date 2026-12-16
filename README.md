@@ -127,7 +127,7 @@ Hermes cron (monitor: so acorda quando a assinatura da fila muda)
      resolve editorial -> executa midia (download, WebP, upload, credito)
      -> normaliza tecnicamente (featured 1280x720 WebP; inline nao-WebP
         relevante convertida — sem LLM) -> monta conteudo (trailer + CTA + Fonte)
-     -> checklist INTEIRO (backup, pending, relevancia, Fonte, 2/4/6, featured,
+     -> checklist INTEIRO (backup, pending, relevancia, Fonte, cota de mídia, featured,
         WebP, dimensoes, trailer oficial opcional (sem bloqueio por ausência), CTA, qualidade de texto,
         estrutura, schema)
      -> falha: needs_rework + estado blocked (backoff 30m/2h; 3a falha
@@ -340,8 +340,9 @@ O Hermes suporta cron jobs com `--skill` e `--workdir`, e cada execucao ocorre e
   completo (validacao deterministica por codigo); sem credito completo sao
   removidas e exigem redescobrimento no media_plan.
 - Escolher novas imagens por contexto da secao.
-- Minimo OBRIGATORIO 2/4/6 (2 <= 600 palavras, 4 <= 1000, 6 acima; listicle =
-  max(2, itens)) — sem waiver; o apply recusa abaixo do minimo.
+- Artigos comuns V1: mínimo 2/2/4 (2 até 1.000 palavras, 4 acima). Nas listas,
+  vale o maior entre o mínimo por extensão 2/4/6 e a contagem de itens. O
+  checklist aplica a cota ao corpo, não à capa.
 - Listicle é planejado pela mídia: uma imagem inline distinta e validada por
   item; a featured não entra na conta. Quatro imagens inline permitem no máximo
   quatro itens. `media-validate editorial.json --post-id ID` informa capacidade

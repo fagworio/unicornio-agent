@@ -495,8 +495,11 @@ NEW | PROCESSING | BLOCKED | PARTIAL | READY | SKIPPED | UNCERTAIN | AWAITING_HU
   diferentes); a featured não reaparece no corpo. Bloqueado por
   `imagens_similares`: remova as cópias e siga — o mínimo é dimensionado pelos
   frames distintos reais, NUNCA repita para atingir a cota.
-- IMAGENS SÃO OBRIGATÓRIAS (2/4/6 sem waiver). Se a busca honesta não encontrar
-  mídia, deixe o plano vazio e execute `apply`: falha exclusivamente de mídia é
+- IMAGENS SÃO OBRIGATÓRIAS. No V1, artigos comuns seguem 2/2/4; listas mantêm
+  2/4/6 por extensão e uma imagem distinta por item (vale o maior mínimo).
+  Use a cota e o déficit do CLI; não descarte imagens válidas para igualar a cota.
+  Se a busca honesta não encontrar mídia, deixe o plano vazio e execute
+  `apply`: falha exclusivamente de mídia é
   `PARTIAL`, nunca `uncertain`. Trailer oficial é opcional: se não for verificável, não insira o vídeo e não bloqueie o post por isso.
 - NUNCA leia `src/**`, `pyproject.toml`, `.env` nem testes — o CLI é a interface.
   Não repita comandos; não re-prepare post já visto.

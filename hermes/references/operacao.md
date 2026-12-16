@@ -70,8 +70,9 @@
 
 - H2s de listicle PRECISAM ser numerados (`1. Obra: descrição`).
 - Keyword: toda palavra significativa precisa aparecer no título E no corpo.
-- Imagens do corpo: mínimo 2/4/6 conforme checklist e sem repetição. No V1
-  padrão a capa é o anexo original do WordPress, normalizado para WebP 1280×720;
+- Imagens do corpo: siga o mínimo do checklist e não repita imagens. Artigos
+  comuns V1 seguem 2/2/4; listas conservam 2/4/6 por extensão e uma por item.
+  No V1 padrão a capa é o anexo original do WordPress, normalizado para WebP 1280×720;
   sem Vision de assunto ou busca de substituta.
 - Comandos de revisão humana: `retry POST_ID` (zera tentativas/cooldown),
   `discard POST_ID [--reason]` (sai da fila), `uncertain POST_ID --reason`
