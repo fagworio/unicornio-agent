@@ -625,6 +625,27 @@ def _write_json(path: Path, payload: Any) -> str:
     return str(path)
 
 
+def _record_generation_failure(
+    root: Path, batch_id: str, posts: list[dict[str, Any]], input_sha256: str,
+    provider: str, error: EditorialProviderError,
+) -> None:
+    # Keep an immutable, redacted attempt record. No malformed output may
+    # enter apply or replace any previously signed result.
+    attempt = uuid.uuid4().hex
+    ids = [int(post["post_id"]) for post in posts]
+    diagnostic = batch_directory(root, batch_id) / f"editorial.failure-{attempt}.json"
+    _write_json(diagnostic, {
+        "batch_id": batch_id, "post_ids": ids, "source_input_sha256": input_sha256,
+        "attempt": attempt, "failure_class": error.failure_class,
+        "provider": provider, "at": datetime.now(timezone.utc).isoformat(),
+    })
+    error.diagnostic = {
+        "failure_receipt": str(diagnostic), "failed_batch_id": batch_id,
+        "unprocessed_post_ids": ids,
+        "recovery": "prepare_singletons_once" if len(ids) > 1 and error.retryable else "defer_post",
+    }
+
+
 def _editorial_output_integrity_path(destination: Path) -> Path:
     return destination.with_name(f"{destination.name}.integrity.json")
 
@@ -992,6 +1013,10 @@ def generate_editorial_batch(
             )
             if failure_class == "timeout":
                 error.timeout_measurements = metadata
+                if error.retryable:
+                    _record_generation_failure(
+                        operation_root, batch_id, posts, input_sha256, selected_provider, error,
+                    )
             raise error from exc
         body = {
             "choices": [{"message": {"content": response_text}}],
@@ -1077,21 +1102,7 @@ def generate_editorial_batch(
             media_source_policy=media_source_policy,
         )
     except EditorialProviderError as exc:
-        # Keep an immutable, redacted attempt record. No malformed output may
-        # enter apply or replace any previously signed result.
-        attempt = uuid.uuid4().hex
-        ids = [int(post["post_id"]) for post in posts]
-        diagnostic = batch_directory(operation_root, batch_id) / f"editorial.failure-{attempt}.json"
-        _write_json(diagnostic, {
-            "batch_id": batch_id, "post_ids": ids, "source_input_sha256": input_sha256,
-            "attempt": attempt, "failure_class": exc.failure_class,
-            "provider": selected_provider, "at": datetime.now(timezone.utc).isoformat(),
-        })
-        exc.diagnostic = {
-            "failure_receipt": str(diagnostic), "failed_batch_id": batch_id,
-            "unprocessed_post_ids": ids,
-            "recovery": "prepare_singletons_once" if len(ids) > 1 and exc.retryable else "defer_post",
-        }
+        _record_generation_failure(operation_root, batch_id, posts, input_sha256, selected_provider, exc)
         raise
     input_retry_modes = {
         int(item["post_id"]): str(item.get("retry_mode") or "").strip()

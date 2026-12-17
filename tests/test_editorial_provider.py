@@ -978,6 +978,52 @@ class EditorialProviderTests(unittest.TestCase):
         self.assertEqual(backoff["batch_id"], "editorial-test")
         self.assertEqual(backoff["retry_after_seconds"], 45)
 
+    def test_hermes_timeout_audits_only_the_failed_generation(self):
+        from unicornio_editor.ai_provider import AIProviderError
+
+        for ids, retryable, recovery in (
+            ([1, 2], True, "prepare_singletons_once"),
+            ([1], True, "defer_post"),
+            ([1, 2], False, None),
+        ):
+            with self.subTest(ids=ids, retryable=retryable), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                source = root / "editorial.input.json"
+                source.write_text(json.dumps({
+                    "batch_id": "timeout-test",
+                    "posts": [{"post_id": post_id, "cleaned_html": "<p>Entrada privada</p>"} for post_id in ids],
+                }), encoding="utf-8")
+                metadata = {"configured_timeout_seconds": 90}
+                error = AIProviderError(
+                    "timeout com detalhe privado", failure_class="timeout",
+                    retryable=retryable, metadata=metadata,
+                )
+                with mock.patch(
+                    "unicornio_editor.editorial_provider.hermes_command_available", return_value=True,
+                ), mock.patch(
+                    "unicornio_editor.editorial_provider.call_hermes_oneshot", side_effect=error,
+                ) as provider, self.assertRaises(EditorialProviderError) as raised:
+                    generate_editorial_batch(
+                        source, api_key="", base_url=self.base, model="", root=root,
+                        provider="hermes", emit_media_input=True,
+                    )
+
+                provider.assert_called_once()
+                failure = raised.exception
+                self.assertEqual(failure.failure_class, "timeout")
+                self.assertEqual(failure.timeout_measurements, metadata)
+                self.assertEqual(failure.diagnostic.get("recovery"), recovery)
+                if recovery is not None:
+                    self.assertEqual(failure.diagnostic["unprocessed_post_ids"], ids)
+                    receipt = Path(failure.diagnostic["failure_receipt"])
+                    payload = receipt.read_text(encoding="utf-8")
+                    self.assertNotIn("privad", payload)
+                    self.assertEqual(json.loads(payload)["post_ids"], ids)
+                    self.assertEqual(json.loads(payload)["failure_class"], "timeout")
+                self.assertFalse(list(root.rglob("editorial.output.json")))
+                self.assertFalse(list(root.rglob("media.input.json")))
+                self.assertFalse(editorial_backoff_status(root)["active"])
+
     def test_hermes_429_persists_retry_after_for_the_original_batch(self):
         from unicornio_editor.ai_provider import AIProviderError
 
@@ -1001,6 +1047,7 @@ class EditorialProviderTests(unittest.TestCase):
 
         self.assertEqual(raised.exception.failure_class, "rate_limited")
         self.assertEqual(raised.exception.retry_after_seconds, 75)
+        self.assertNotIn("recovery", raised.exception.diagnostic)
         self.assertTrue(backoff["active"])
         self.assertEqual(backoff["batch_id"], "editorial-test")
 
