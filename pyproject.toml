@@ -15,6 +15,7 @@ dependencies = [
 [project.optional-dependencies]
 test = ["pytest>=8.0,<9"]
 media-search = ["ddgs==9.16.0"]
+dev = ["ruff>=0.6"]
 
 [project.scripts]
 unicornio-editor = "unicornio_editor.cli:main"
@@ -26,3 +27,10 @@ where = ["src"]
 testpaths = ["tests"]
 addopts = "-q"
 markers = ["integration: uses an isolated live service such as ephemeral WordPress"]
+
+[tool.ruff]
+target-version = "py311"
+line-length = 120
+
+[tool.ruff.lint]
+select = ["E9", "F821", "F822", "F823"]

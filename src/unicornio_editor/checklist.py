@@ -172,56 +172,16 @@ def _required_image_count(
     return minimum_image_count(words)
 
 
-def run_pre_publish_checklist(
+def _check_core_post_gates(
+    check,
     *,
     post: Mapping[str, Any],
     editorial: Mapping[str, Any],
     content: str,
     backup_path: str | Path | None,
     config: Config,
-    client: WordPressClient | None = None,
-    attempts: int = 0,
-    media_context: Mapping[str, Any] | None = None,
-    v1_visual_featured: bool = False,
-    technical_cover_only: bool = False,
-    v1_media_quota: bool = False,
-) -> dict[str, Any]:
-    """Run every policy rule in sequence and report the result per item."""
-    if not isinstance(post, Mapping):
-        raise TypeError("post must be a mapping")
-    if not isinstance(editorial, Mapping):
-        raise TypeError("editorial must be a mapping")
-    if not isinstance(content, str):
-        raise TypeError("content must be a string")
-
-    items: list[dict[str, Any]] = []
-
-    def check(
-        name: str,
-        ok: bool,
-        detail: str,
-        skipped: bool = False,
-        invalid_media: list[dict[str, Any]] | None = None,
-        blocker: str | None = None,
-        phase: str | None = None,
-        retryable: bool = False,
-        error: bool = False,
-    ) -> None:
-        item: dict[str, Any] = {
-            "name": name,
-            "status": "skip" if skipped else ("error" if error else ("pass" if ok else "fail")),
-            "detail": detail,
-        }
-        if invalid_media:
-            item["invalid_media"] = invalid_media
-        if blocker:
-            item["blocker"] = blocker
-        if phase:
-            item["phase"] = phase
-        if retryable:
-            item["retryable"] = True
-        items.append(item)
-
+) -> tuple[Mapping[str, Any], dict[str, Any], Mapping[str, Any]]:
+    """Evaluate core post, relevance, content, language, and source gates (1-5)."""
     # 1. Backup snapshot before any processing.
     backup_ok = bool(backup_path) and Path(str(backup_path)).exists()
     check("backup", backup_ok, f"snapshot: {backup_path}" if backup_ok else "snapshot ausente")
@@ -298,6 +258,131 @@ def run_pre_publish_checklist(
         check("fonte_original_link", has_fonte, f"original_link presente; bloco Fonte {'ok' if has_fonte else 'AUSENTE no conteudo'}")
     else:
         check("fonte_original_link", True, "sem original_link; bloco Fonte nao exigido", skipped=True)
+
+    return relevance, language_report, meta
+
+
+def _check_text_and_schema_gates(
+    check,
+    *,
+    post: Mapping[str, Any],
+    editorial: Mapping[str, Any],
+    content: str,
+    config: Config,
+    relevance: Mapping[str, Any],
+    categories: Any,
+) -> None:
+    """Evaluate CTA, HTML semantics, text quality, list structure, and schema (10-14)."""
+    # 10. Canonical CTA must be present.
+    check("cta_canonico", _CTA_MARKER in content, "CTA canonico presente" if _CTA_MARKER in content else "CTA AUSENTE")
+
+    # 11. Final HTML semantics: the template owns H1, while editorial content
+    # must use a continuous H2/H3/H4 hierarchy.
+    semantic_errors = _html_semantics_errors(content)
+    check(
+        "html_semantics",
+        not semantic_errors,
+        "HTML semântico válido" if not semantic_errors else "; ".join(semantic_errors),
+    )
+
+    # 12. Text quality gates (keyword, dashes, AI phrasing, subheadings).
+    try:
+        seo = editorial.get("seo") if isinstance(editorial.get("seo"), Mapping) else {}
+        post_title = post.get("title") if isinstance(post, Mapping) else ""
+        if isinstance(post_title, Mapping):
+            post_title = post_title.get("raw") or post_title.get("rendered") or ""
+        quality = validate_content_quality(
+            content,
+            title=str(seo.get("title") or editorial.get("title") or post_title or ""),
+            focus_keyword=str(seo.get("focus_keyword") or ""),
+            matched_topics=relevance.get("matched_topics") or [],
+            allowed_topics=config.site_topics,
+        )
+        check("qualidade_texto", True, f"{quality['words']} palavras, qualidade ok")
+    except ContentQualityError as exc:
+        check("qualidade_texto", False, str(exc))
+
+    # 13. Numbered-list structural validation when applicable.
+    try:
+        validate_list_content(
+            str((post.get("title") or {}).get("raw") or editorial.get("seo", {}).get("title") or ""),
+            content,
+            categories,
+        )
+        check("estrutura_lista", True, "estrutura de lista validada (ou nao aplicavel)")
+    except ListContentError as exc:
+        check("estrutura_lista", False, str(exc))
+
+    # 14. Strict editorial schema validation.
+    try:
+        validate_editorial(
+            editorial,
+            min_confidence=config.min_relevance_confidence,
+            media_source_policy=str(getattr(config, "media_source_policy", "strict")),
+        )
+        check("schema_editorial", True, "JSON editorial valido no schema estrito")
+    except EditorialValidationError as exc:
+        check("schema_editorial", False, str(exc))
+
+
+def run_pre_publish_checklist(
+    *,
+    post: Mapping[str, Any],
+    editorial: Mapping[str, Any],
+    content: str,
+    backup_path: str | Path | None,
+    config: Config,
+    client: WordPressClient | None = None,
+    attempts: int = 0,
+    media_context: Mapping[str, Any] | None = None,
+    v1_visual_featured: bool = False,
+    technical_cover_only: bool = False,
+    v1_media_quota: bool = False,
+) -> dict[str, Any]:
+    """Run every policy rule in sequence and report the result per item."""
+    if not isinstance(post, Mapping):
+        raise TypeError("post must be a mapping")
+    if not isinstance(editorial, Mapping):
+        raise TypeError("editorial must be a mapping")
+    if not isinstance(content, str):
+        raise TypeError("content must be a string")
+
+    items: list[dict[str, Any]] = []
+
+    def check(
+        name: str,
+        ok: bool,
+        detail: str,
+        skipped: bool = False,
+        invalid_media: list[dict[str, Any]] | None = None,
+        blocker: str | None = None,
+        phase: str | None = None,
+        retryable: bool = False,
+        error: bool = False,
+    ) -> None:
+        item: dict[str, Any] = {
+            "name": name,
+            "status": "skip" if skipped else ("error" if error else ("pass" if ok else "fail")),
+            "detail": detail,
+        }
+        if invalid_media:
+            item["invalid_media"] = invalid_media
+        if blocker:
+            item["blocker"] = blocker
+        if phase:
+            item["phase"] = phase
+        if retryable:
+            item["retryable"] = True
+        items.append(item)
+
+    relevance, language_report, meta = _check_core_post_gates(
+        check,
+        post=post,
+        editorial=editorial,
+        content=content,
+        backup_path=backup_path,
+        config=config,
+    )
 
     # 6. Body images per content length (SEO rule: 2/4/6 minimum). The
     #    minimum ALWAYS holds — an image-less post must not be published.
@@ -1171,56 +1256,15 @@ def run_pre_publish_checklist(
     else:
         check("trailer_youtube", True, "conteudo nao e de jogo; trailer nao exigido", skipped=True)
 
-    # 10. Canonical CTA must be present.
-    check("cta_canonico", _CTA_MARKER in content, "CTA canonico presente" if _CTA_MARKER in content else "CTA AUSENTE")
-
-    # 11. Final HTML semantics: the template owns H1, while editorial content
-    # must use a continuous H2/H3/H4 hierarchy.
-    semantic_errors = _html_semantics_errors(content)
-    check(
-        "html_semantics",
-        not semantic_errors,
-        "HTML semântico válido" if not semantic_errors else "; ".join(semantic_errors),
+    _check_text_and_schema_gates(
+        check,
+        post=post,
+        editorial=editorial,
+        content=content,
+        config=config,
+        relevance=relevance,
+        categories=categories,
     )
-
-    # 12. Text quality gates (keyword, dashes, AI phrasing, subheadings).
-    try:
-        seo = editorial.get("seo") if isinstance(editorial.get("seo"), Mapping) else {}
-        post_title = post.get("title") if isinstance(post, Mapping) else ""
-        if isinstance(post_title, Mapping):
-            post_title = post_title.get("raw") or post_title.get("rendered") or ""
-        quality = validate_content_quality(
-            content,
-            title=str(seo.get("title") or editorial.get("title") or post_title or ""),
-            focus_keyword=str(seo.get("focus_keyword") or ""),
-            matched_topics=relevance.get("matched_topics") or [],
-            allowed_topics=config.site_topics,
-        )
-        check("qualidade_texto", True, f"{quality['words']} palavras, qualidade ok")
-    except ContentQualityError as exc:
-        check("qualidade_texto", False, str(exc))
-
-    # 13. Numbered-list structural validation when applicable.
-    try:
-        validate_list_content(
-            str((post.get("title") or {}).get("raw") or editorial.get("seo", {}).get("title") or ""),
-            content,
-            categories,
-        )
-        check("estrutura_lista", True, "estrutura de lista validada (ou nao aplicavel)")
-    except ListContentError as exc:
-        check("estrutura_lista", False, str(exc))
-
-    # 14. Strict editorial schema validation.
-    try:
-        validate_editorial(
-            editorial,
-            min_confidence=config.min_relevance_confidence,
-            media_source_policy=str(getattr(config, "media_source_policy", "strict")),
-        )
-        check("schema_editorial", True, "JSON editorial valido no schema estrito")
-    except EditorialValidationError as exc:
-        check("schema_editorial", False, str(exc))
 
     # 15. Vision gate (optional, fail-closed when enabled): a cheap vision
     #     model confirms the FEATURED image depicts the subject (key art, not
