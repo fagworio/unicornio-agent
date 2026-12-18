@@ -44,7 +44,7 @@ def image_is_mostly_flat(path, *, sample_px=12000, edge_threshold=18.0) -> bool:
                 Image.Resampling.BOX,
             )
             w, h = small.size
-            pixels = list(small.getdata())
+            pixels = small.tobytes()
             total = 0.0
             count = 0
             for y in range(1, h - 1):
