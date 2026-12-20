@@ -47,6 +47,26 @@ proteção de época nem margem antes do Publisher. A indicação genérica de
 `running` do mesmo disparo, por si só, não é prova de ciclo editorial aberto.
 <!-- v1-cron-admission:end -->
 
+<!-- v1-natural-deadline:start -->
+**Prazo no cron natural:** após admissão `self_only`, a margem de 35 minutos
+da regra de dispatch manual não se aplica só porque outro job está no
+calendário. Um SEO apenas agendado não é um escritor ativo nem um prazo do
+Editorial. Se `cards` retornar IDs e houver orçamento, tempo e nenhum
+bloqueio real, continue para `prepare-batch` com os cards elegíveis.
+Exemplo: SEO daqui a 21 minutos, ausência de escritor ativo verificada e a
+janela real do Publisher a mais de 35 minutos não justificam
+`deadline_reached` antes do preparo.
+
+Antes de cada etapa que possa gravar, revalide escritor ativo, gravação
+anterior não conciliada, locks, proteções de época e margem da janela
+real do Publisher. Esta regra não transforma estado desconhecido em
+liberação e não muda a margem para dispatch manual. Use
+`deadline_reached` somente quando houver prazo efetivamente atingido ou
+tempo insuficiente para uma etapa segura. Registre a etapa e o sinal
+observado, com horário e margem quando aplicáveis; não atribua timeout
+a um comando que retornou normalmente.
+<!-- v1-natural-deadline:end -->
+
 O cron editorial restaura o fluxo V1 por comandos explícitos e idempotentes:
 
 ```bash

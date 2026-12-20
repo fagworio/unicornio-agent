@@ -32,6 +32,22 @@ class HermesAssetsTests(unittest.TestCase):
         self.assertIn("bloqueio individual (lock, retomada, H2/layout", installer)
         self.assertIn("--exclude-post-id repetido", installer)
 
+    def test_natural_editorial_deadline_does_not_use_scheduled_seo(self):
+        skill = (ROOT / "hermes" / "SKILL.md").read_text()
+        start = "<!-- v1-natural-deadline:start -->"
+        end = "<!-- v1-natural-deadline:end -->"
+        self.assertEqual(skill.count(start), 1)
+        self.assertEqual(skill.count(end), 1)
+        section = skill.split(start)[1].split(end)[0]
+        section = " ".join(section.split())
+        for item in (
+            "self_only", "dispatch manual", "SEO apenas agendado",
+            "continue para `prepare-batch`", "escritor ativo",
+            "gravação anterior não conciliada", "janela real do Publisher",
+            "prazo efetivamente atingido",
+        ):
+            self.assertIn(item, section)
+
     def test_wordpress_meta_exposes_publish_operation_identity(self):
         content = (ROOT / "wp" / "mu-plugins" / "unicornio-rest-meta.php").read_text()
         self.assertIn("'_ai_editor_publish_operation_id'", content)
