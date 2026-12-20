@@ -1112,6 +1112,11 @@ class EditorialProviderTests(unittest.TestCase):
         self.assertIn("not examples or incidental mentions", _SYSTEM_PROMPT)
         self.assertIn("event, use game_name=null", _SYSTEM_PROMPT)
         self.assertIn("Preserve factual mentions in the text", _SYSTEM_PROMPT)
+        prompt = " ".join(_SYSTEM_PROMPT.split())
+        self.assertIn("standard retry without a retained draft", prompt)
+        self.assertIn("in seo.title (or the visible title if there is no SEO title)", prompt)
+        self.assertIn("and in the visible article body", prompt)
+        self.assertIn("Leave a verified media_only_resume unchanged", prompt)
 
     def test_missing_game_identity_recovery_keeps_text_and_uses_only_original_facts(self):
         source_post = {

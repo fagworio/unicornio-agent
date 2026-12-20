@@ -97,3 +97,32 @@ def test_text_feedback_carries_across_expired_cooldown_not_changed_source(tmp_pa
     assert previous_v1_deferral_reason(tmp_path, {**post, "modified_gmt": "new"}, signature="source") == ""
     projection = _model_facing_context({"previous_text_preflight": "editorial_dash"})
     assert projection["requirements"]["editorial_text_preflight"]["code"] == "editorial_dash"
+
+
+@pytest.mark.parametrize(("seo_title", "visible_title", "body", "missing"), [
+    ("Guia de Hallownest", "Pharloom recebe novidades", "<p>O estúdio anunciou Pharloom.</p>", ["seo.title"]),
+    ("Pharloom recebe novidades", "Guia de Hallownest", "<p>O estúdio mostrou um jogo.</p>", ["body"]),
+    ("", "Guia de Hallownest", "<p>O estúdio mostrou um jogo.</p>", ["title", "body"]),
+    ("Pharloom em destaque", "Guia de Hallownest", "<p>Pharloom tem uma área nova.</p>", []),
+])
+def test_keyword_diagnostic_uses_effective_title_and_never_keeps_rejected_text(
+    tmp_path, seo_title, visible_title, body, missing,
+):
+    directory = tmp_path / "work/batches/retry-keyword"
+    directory.mkdir(parents=True)
+    (directory / "post-1.json").write_text(json.dumps({"post_id": 1}))
+    payload = editorial(body)
+    payload["title"] = visible_title
+    payload["seo"]["title"] = seo_title
+    item = {"post_id": 1, "status": "ok", "editorial": payload}
+    batch = {"batch_id": "retry-keyword", "results": [item]}
+    prevalidate_batch_editorial_prose(batch, tmp_path)
+    if missing:
+        assert item["error_code"] == "editorial_text_preflight_focus_keyword_mismatch"
+        assert item["editorial_text_diagnostic"] == {"focus_keyword_missing_in": missing}
+        assert "editorial" not in item
+        assert "Pharloom" not in json.dumps(item)
+    else:
+        assert item["status"] == "ok"
+        assert "editorial_text_diagnostic" not in item
+        assert item["editorial"] is payload

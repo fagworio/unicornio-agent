@@ -21,7 +21,7 @@ from . import session_budget
 from .checklist import _canonical_image_url, v1_image_quota
 from .content_quality import (
     V1_TEXT_PREFLIGHT_MESSAGES, V1_TEXT_PREFLIGHT_PREFIX,
-    normalize_editorial_dashes, v1_editorial_prose_issue,
+    keyword_missing_fields, normalize_editorial_dashes, v1_editorial_prose_issue,
 )
 from .eligibility import resolve_post_eligibility
 from .editorial_schema import EditorialValidationError
@@ -467,13 +467,20 @@ def prevalidate_batch_editorial_prose(batch: dict[str, Any], root: Path) -> None
         if not isinstance(body, str) or not body.strip():
             continue
         seo = editorial.get("seo") or draft.get("seo") or {}
-        issue = v1_editorial_prose_issue(
-            body, title=str(seo.get("title") or editorial.get("title") or context.get("title") or ""),
-            focus_keyword=str(seo.get("focus_keyword") or ""),
-        )
+        title = str(seo.get("title") or editorial.get("title") or context.get("title") or "")
+        focus_keyword = str(seo.get("focus_keyword") or "")
+        issue = v1_editorial_prose_issue(body, title=title, focus_keyword=focus_keyword)
         if not issue:
             continue
         code, reason = issue
+        if code == "focus_keyword_mismatch":
+            title_field = "seo.title" if seo.get("title") else "title"
+            item["editorial_text_diagnostic"] = {
+                "focus_keyword_missing_in": [
+                    title_field if field == "title" else field
+                    for field in keyword_missing_fields(focus_keyword, title, body)
+                ],
+            }
         item.pop("editorial", None)
         item.update(
             status="needs_retry", retry_kind="text", failure_class="editorial_text_preflight",
