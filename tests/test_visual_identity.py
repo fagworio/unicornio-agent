@@ -201,7 +201,9 @@ def test_visual_comparison_uses_only_remaining_media_time(monkeypatch, tmp_path,
     monkeypatch.setattr(gate.time, "monotonic", lambda: now[0])
     monkeypatch.setattr(gate, "_call_visual_comparison", provider)
     call_budget = [0]
-    budget = ApplyBudget(batch_deadline=137.0, http_timeout=15.0)
+    # Four HTTP requests plus ten seconds are reserved for finalization.
+    # Leave exactly two seconds for the LOW/HIGH comparison as before.
+    budget = ApplyBudget(batch_deadline=172.0, http_timeout=15.0)
     assert budget.media_deadline() == 102.0
     token = current_apply_budget.set(budget)
     try:
