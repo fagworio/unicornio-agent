@@ -613,6 +613,64 @@ def interrupt_v1_apply(root: Path, invocation: str | None, deadline_seconds: int
     return _update(root, run_id, interrupt) is not None
 
 
+def _observe_terminal(receipt: dict, reported: str) -> dict:
+    """Describe the stop from bounded command evidence, not caller assurances.
+
+    Closing a receipt is always safe: the classification is not permission to
+    resume or to write. A resource observed exhausted after a command is an
+    objective stop condition, not proof that it caused that command to fail.
+    """
+    last = receipt["stages"][-1]
+    signal = last.get("command_stop_kind")
+    observed = {
+        "budget": "budget_exhausted", "timeout": "deadline_reached",
+        "provider": "provider_backoff", "global": "global_failure",
+    }.get(signal)
+    source = "last_command_signal" if observed else None
+    budget = last.get("budget_after") or {}
+    remaining = receipt["remaining_post_ids"]
+    unreconciled = bool(receipt["unreconciled_commands"] or any(
+        stage.get("unresolved_post_ids") for stage in receipt["stages"]
+    ))
+    bounded = bool(receipt.get("stage_limit_reached") or receipt.get("id_limit_reached"))
+    if observed is None and last.get("state") == "returned" and not unreconciled and not bounded:
+        used, limit = budget.get("context_bytes_used"), budget.get("context_bytes_budget")
+        touched, cap = budget.get("posts_touched_count"), budget.get("max_posts_touched")
+        if (type(used) is int and type(limit) is int and limit > 0 and used >= limit
+                and budget.get("context_budget_exceeded") is True):
+            observed, source = "budget_exhausted", "observed_context_limit"
+        elif (type(touched) is int and type(cap) is int and cap > 0 and touched >= cap
+                and budget.get("remaining_posts") == budget.get("posts_reserved_capacity_count") == 0):
+            observed, source = "budget_exhausted", "observed_touch_limit"
+        elif (type(budget.get("ready")) is int and type(budget.get("target_ready")) is int
+                and budget["target_ready"] > 0 and budget["ready"] >= budget["target_ready"]):
+            observed, source = "target_reached", "observed_ready_target"
+        elif (last.get("stage") == "selection" and last.get("pending_scan_complete") is True
+                and last.get("selected_post_ids") == [] and not remaining and not signal):
+            observed, source = "complete", "complete_selection_empty"
+    if observed is None and reported in {"complete", "work_remaining"} and (remaining or unreconciled or bounded):
+        observed, source = "work_remaining", "remaining_work_observed"
+    if observed is None:
+        observed, source = "interrupted_undiagnosed", "no_conclusive_evidence"
+        evidence = "insufficient"
+    else:
+        evidence = "proven" if reported == observed or (reported == "complete" and observed == "target_reached") else "contradictory"
+    if unreconciled:
+        action = "reconcile"
+    elif observed in {"budget_exhausted", "deadline_reached", "provider_backoff", "target_reached"}:
+        action = "wait"
+    elif observed == "global_failure" or bounded:
+        action = "reconcile"
+    elif observed == "complete":
+        action = "close"
+    else:
+        action = "resume"
+    return {
+        "observed_reason": observed, "evidence_status": evidence,
+        "observation_source": source, "next_action": action,
+    }
+
+
 def finish_v1_cycle(root: Path, reason: str) -> dict:
     if reason not in V1_CYCLE_FINISH_REASONS or not (run_id := _run_id()):
         return {"status": "not_recorded"}
@@ -621,22 +679,18 @@ def finish_v1_cycle(root: Path, reason: str) -> dict:
         if not receipt["stages"]:
             return False
         _summary(receipt)
+        observation = _observe_terminal(receipt, reason)
         actual = reason
         if reason == "complete":
-            last = receipt["stages"][-1]
-            last_signal = last.get("command_stop_kind")
-            if last_signal in {"budget", "timeout", "provider", "global"}:
-                actual = {
-                    "budget": "budget_exhausted", "timeout": "deadline_reached",
-                    "provider": "provider_backoff", "global": "global_failure",
-                }[last_signal]
-            elif (
-                receipt["remaining_post_ids"] or receipt["unreconciled_commands"]
-                or receipt.get("stage_limit_reached") or receipt["id_limit_reached"]
-                or last.get("state") == "failed" or last_signal == "unclassified"
-            ):
-                actual = "work_remaining"
-        terminal = {"reported_reason": reason, "source": "explicit_session_end", "at": _now()}
+            observed = observation["observed_reason"]
+            # Keep legacy reason vocabulary, but never claim complete from an
+            # incomplete or unobserved scan. The new fields are authoritative
+            # for automation and diagnostic consumers.
+            if observed == "target_reached":
+                actual = "complete"
+            else:
+                actual = observed if observed in V1_CYCLE_FINISH_REASONS else "work_remaining"
+        terminal = {"reported_reason": reason, "source": "explicit_session_end", "at": _now(), **observation}
         if actual == "global_failure":
             last = receipt["stages"][-1]
             diagnostic = {"evidence": "not_recorded"}
@@ -686,5 +740,8 @@ def finish_v1_cycle(root: Path, reason: str) -> dict:
     return {
         "status": "closed", "run_id": run_id, "terminal_reason": receipt["terminal_reason"],
         "remaining_post_ids": receipt["remaining_post_ids"], "ready_post_ids": receipt["ready_post_ids"],
+        **{key: receipt["terminal"][key] for key in (
+            "reported_reason", "observed_reason", "evidence_status", "next_action",
+        )},
         "receipt": str(_path(root, run_id)),
     }

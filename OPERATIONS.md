@@ -497,6 +497,18 @@ declarou a falha, mas o recibo não comprova a causa. Consulte a mesma
 sessão do cron; não aumente o orçamento ou reexecute trabalhos já aplicados
 com base apenas no motivo terminal.
 
+Os recibos novos distinguem `terminal.reported_reason` (declaração do caller)
+de `terminal.observed_reason`, `evidence_status` e `next_action`. O diagnóstico
+anterior e a enumeração legada de `terminal_reason` continuam disponíveis
+para compatibilidade, mas não comprovam a causa sozinhos. Um teto observado
+depois de um comando é uma condição objetiva de parada, não a causa de uma
+falha daquele comando. Uma seleção parcial ou desconhecida sem IDs retornados
+não comprova fila vazia; uma declaração `complete` sem evidência não fecha como
+conclusão normal. `interrupted_undiagnosed` indica ausência de prova. O fechamento
+continua permitido; `next_action=reconcile` prevalece quando uma operação ficou
+incerta. `resume` não autoriza replay de artefatos antigos: preserve a
+revalidação de identidade, elegibilidade, locks e o readback.
+
 
 ### Prazo do apply V1
 

@@ -621,3 +621,95 @@ def test_generation_provider_error_projects_only_safe_timeout_numbers(cycle, mon
     assert event["command_failure"] == expected
     assert report["ready_post_ids"] == []
     assert "private-" not in json.dumps(report)
+
+
+def test_terminal_distinguishes_unsupported_deadline_from_safe_closure(cycle):
+    root, event, read = cycle
+    event("cards", {"cards": [{"id": 8}], "pending_scan_complete": False})
+    result = receipt.finish_v1_cycle(root, "deadline_reached")
+    terminal = read()["terminal"]
+    assert terminal["reported_reason"] == "deadline_reached"
+    assert terminal["observed_reason"] == result["observed_reason"] == "interrupted_undiagnosed"
+    assert terminal["evidence_status"] == "insufficient"
+    assert terminal["next_action"] == "resume"
+    assert result["remaining_post_ids"] == [8]
+    assert result["status"] == "closed"
+
+
+def test_terminal_correctly_recognizes_exhausted_touch_budget_after_apply(cycle):
+    root, _, read = cycle
+    token = receipt.start_v1_cycle_stage(root, "apply-batch", input_post_ids=[8])
+    receipt.record_v1_cycle_stage(
+        root, "apply-batch", token, {"posts": [{"post_id": 8, "status": "partial"}]},
+        budget_before={"remaining_posts": 1, "posts_touched_count": 9, "max_posts_touched": 10,
+                       "posts_reserved_capacity_count": 0, "context_budget_exceeded": False},
+        budget_after={"remaining_posts": 0, "posts_touched_count": 10, "max_posts_touched": 10,
+                      "posts_reserved_capacity_count": 0, "context_budget_exceeded": False,
+                      "context_bytes_used": 403037, "context_bytes_budget": 600000},
+    )
+    result = receipt.finish_v1_cycle(root, "budget_exhausted")
+    assert result["observed_reason"] == "budget_exhausted"
+    assert result["evidence_status"] == "proven"
+    assert result["next_action"] == "wait"
+    terminal = read()["terminal"]
+    assert terminal["observation_source"] == "observed_touch_limit"
+    assert terminal["diagnostic"] == {"evidence": "not_recorded"}
+
+
+def test_terminal_rejects_false_complete_for_partial_scan(cycle):
+    root, event, read = cycle
+    event("cards", {"cards": [], "pending_scan_complete": False})
+    result = receipt.finish_v1_cycle(root, "complete")
+    assert result["terminal_reason"] == "work_remaining"
+    assert result["observed_reason"] == "interrupted_undiagnosed"
+    assert result["evidence_status"] == "insufficient"
+    assert result["next_action"] == "resume"
+    assert read()["terminal"]["reported_reason"] == "complete"
+
+
+def test_terminal_complete_requires_empty_bounded_scan(cycle):
+    root, event, read = cycle
+    event("cards", {"cards": [], "pending_scan_complete": True})
+    result = receipt.finish_v1_cycle(root, "complete")
+    assert result["terminal_reason"] == "complete"
+    assert result["observed_reason"] == "complete"
+    assert result["evidence_status"] == "proven"
+    assert result["next_action"] == "close"
+
+
+def test_terminal_mismatched_reporter_reason_preserves_command_evidence(cycle):
+    root, _, read = cycle
+    token = receipt.start_v1_cycle_stage(root, "editorial-generate-batch", input_post_ids=[8])
+    receipt.record_v1_cycle_stage(
+        root, "editorial-generate-batch", token, {},
+        error_kind="provider", failure_code="rate_limited", http_status=429, exit_code=2,
+    )
+    result = receipt.finish_v1_cycle(root, "deadline_reached")
+    assert result["observed_reason"] == "provider_backoff"
+    assert result["evidence_status"] == "contradictory"
+    assert result["next_action"] == "wait"
+    assert read()["terminal"]["reported_reason"] == "deadline_reached"
+    assert result["remaining_post_ids"] == [8]
+
+
+def test_terminal_interrupted_writer_never_implies_resume(cycle):
+    root, event, read = cycle
+    event("cards", {"cards": [{"id": 8}]})
+    token = receipt.start_v1_cycle_stage(root, "apply-batch", input_post_ids=[8])
+    assert receipt.interrupt_v1_apply(root, token, 180)
+    result = receipt.finish_v1_cycle(root, "deadline_reached")
+    assert result["observed_reason"] == "deadline_reached"
+    assert result["evidence_status"] == "proven"
+    assert result["next_action"] == "reconcile"
+    assert result["remaining_post_ids"] == [8]
+
+
+def test_terminal_missing_budget_fields_do_not_prove_stop(cycle):
+    root, _, read = cycle
+    token = receipt.start_v1_cycle_stage(root, "apply-batch", input_post_ids=[8])
+    receipt.record_v1_cycle_stage(root, "apply-batch", token,
+                                  {"posts": [{"post_id": 8, "status": "partial"}]},
+                                  budget_after={"remaining_posts": 0})
+    result = receipt.finish_v1_cycle(root, "budget_exhausted")
+    assert result["observed_reason"] == "interrupted_undiagnosed"
+    assert result["evidence_status"] == "insufficient"
