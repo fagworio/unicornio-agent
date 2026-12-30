@@ -2597,9 +2597,16 @@ class WorkflowTests(unittest.TestCase):
             ))
 
     def test_prepare_and_apply_batch_reuse_verified_partial_slots(self):
-        self._assert_prepare_and_apply_batch_reuse_verified_partial_slots(
-            paragraphs=20, required=4, retained_slots=((1, 101), (7, 102)),
-        )
+        # The focus is incremental media reuse, including optional trailer
+        # discovery failure, not the live availability of YouTube search.
+        with mock.patch(
+            "unicornio_editor.workflow.find_cached_game_trailer_with_status",
+            return_value=(None, "search_failed"),
+        ) as discovery:
+            self._assert_prepare_and_apply_batch_reuse_verified_partial_slots(
+                paragraphs=20, required=4, retained_slots=((1, 101), (7, 102)),
+            )
+        discovery.assert_called()
 
     def _assert_prepare_and_apply_batch_reuse_verified_partial_slots(
         self, *, paragraphs, required, retained_slots,
