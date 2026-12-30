@@ -2,11 +2,13 @@
 """Check scheduler overlap without mistaking this invocation for another writer."""
 import argparse
 from contextlib import closing
+import fcntl
 import json
 import os
 from pathlib import Path
 import re
 import sqlite3
+import stat
 import time
 
 SESSION = re.compile(r"local-[0-9a-f]{64}")
@@ -136,10 +138,62 @@ def wait_publisher(
         pause(min(PUBLISHER_POLL_SECONDS, max(0, deadline - clock())))
 
 
+def probe_receipt_mutex(root: Path) -> dict:
+    """Observe the receipt writer's flock on its existing inode, without writing."""
+    work = root / "work"
+    name = ".editorial-cycle-receipt.lock"
+    try:
+        work_fd = os.open(work, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        return {"status": "receipt_mutex_absent"}
+    except OSError:
+        return {"status": "unknown", "reason": "receipt_mutex_path_unverified"}
+    try:
+        work_identity = os.fstat(work_fd)
+        try:
+            before = os.stat(name, dir_fd=work_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            return {"status": "receipt_mutex_absent"}
+        if not stat.S_ISREG(before.st_mode) or before.st_size != 0:
+            return {"status": "unknown", "reason": "receipt_mutex_path_unverified"}
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=work_fd)
+        try:
+            opened = os.fstat(fd)
+            identity = (before.st_dev, before.st_ino)
+            if (
+                not stat.S_ISREG(opened.st_mode) or opened.st_size != 0
+                or (opened.st_dev, opened.st_ino) != identity
+            ):
+                return {"status": "unknown", "reason": "receipt_mutex_inode_changed"}
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return {"status": "blocked", "reason": "receipt_mutex_busy"}
+            after = os.stat(name, dir_fd=work_fd, follow_symlinks=False)
+            current_work = work.lstat()
+            if (
+                (after.st_dev, after.st_ino) != identity
+                or not stat.S_ISREG(after.st_mode) or after.st_size != 0
+                or (current_work.st_dev, current_work.st_ino) != (work_identity.st_dev, work_identity.st_ino)
+            ):
+                return {"status": "unknown", "reason": "receipt_mutex_inode_changed"}
+            # Closing this descriptor releases ONLY our own probe lock.
+            # This instantaneous observation is not admission to write.
+            return {"status": "receipt_mutex_available"}
+        finally:
+            os.close(fd)
+    except OSError:
+        return {"status": "unknown", "reason": "receipt_mutex_evidence_unavailable"}
+    finally:
+        os.close(work_fd)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--job-id", help="assert the installed Editorial job ID")
-    parser.add_argument("--wait-publisher-execution", help="bounded read-only recheck of the observed Publisher execution")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--wait-publisher-execution", help="bounded read-only recheck of the observed Publisher execution")
+    mode.add_argument("--probe-receipt-mutex", action="store_true", help="inspect the existing receipt mutex without writing")
     args = parser.parse_args()
     home = Path(os.environ.get("HERMES_HOME") or Path.home() / ".hermes")
     root = Path(__file__).resolve().parents[1]
@@ -155,9 +209,16 @@ def main() -> int:
         )
     else:
         result = check(home, job_id, os.environ.get("HERMES_SESSION_ID", ""))
+        if args.probe_receipt_mutex and result["status"] == "self_only":
+            result = probe_receipt_mutex(root)
     print(json.dumps(result))
-    expected = "publisher_completed" if args.wait_publisher_execution is not None else "self_only"
-    return 0 if result["status"] == expected else 1
+    if args.probe_receipt_mutex:
+        expected = {"receipt_mutex_available", "receipt_mutex_absent"}
+    elif args.wait_publisher_execution is not None:
+        expected = {"publisher_completed"}
+    else:
+        expected = {"self_only"}
+    return 0 if result["status"] in expected else 1
 
 
 if __name__ == "__main__":

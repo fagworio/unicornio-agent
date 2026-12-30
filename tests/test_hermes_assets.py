@@ -83,6 +83,23 @@ class HermesAssetsTests(unittest.TestCase):
         ):
             self.assertIn(item, section)
 
+    def test_receipt_mutex_recheck_preserves_independent_fences(self):
+        skill = (ROOT / "hermes" / "SKILL.md").read_text()
+        start = "<!-- v1-receipt-mutex-admission:start -->"
+        end = "<!-- v1-receipt-mutex-admission:end -->"
+        self.assertEqual(skill.count(start), 1)
+        self.assertEqual(skill.count(end), 1)
+        section = " ".join(skill.split(start)[1].split(end)[0].split())
+        for item in (
+            "arquivo persistente", "Não apague", "--probe-receipt-mutex",
+            "flock", "sem escrever ou criar", "receipt_mutex_available",
+            "receipt_mutex_absent", "Não são autorização de escrita", "self_only",
+            "escritores reais", "gravações não conciliados", "locks dos posts",
+            "proteção de época", "margem do Publisher", "NO_TRIGGER",
+            "nem trate ausência de FD como prova de reconciliação",
+        ):
+            self.assertIn(item.lower(), section.lower())
+
     def test_wordpress_meta_exposes_publish_operation_identity(self):
         content = (ROOT / "wp" / "mu-plugins" / "unicornio-rest-meta.php").read_text()
         self.assertIn("'_ai_editor_publish_operation_id'", content)

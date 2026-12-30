@@ -594,3 +594,19 @@ de cards e das escritas. Estado incerto, outro Publisher, falha/timeout
 ou falta de margem permanecem bloqueados. O comando padrão e os crons
 não mudam; nenhum replay, alteração no Publisher ou flexibilização da
 qualidade editorial.
+
+
+### Mutex persistente do recibo V1
+
+Em 30/12/2026 às 20h01, após self_only, o Editorial apontou a presença do
+arquivo vazio `work/.editorial-cycle-receipt.lock` sem descritor observado
+e encerrou antes de cards. O escritor `v1_cycle_receipt._update` abre
+o mesmo arquivo em a+b, usa flock e fecha o descritor; o arquivo persiste.
+O helper opcional `--probe-receipt-mutex` confirma a própria admissão e
+testa o inode existente com flock exclusivo não bloqueante, sem criar,
+alterar ou remover arquivo. Disponibilidade ou ausência é uma observação
+instantânea sobre esse mutex, não liberação de transações, de locks dos
+posts, de escritores ativos ou de margem. Estado desconhecido, symlink,
+arquivo não regular, conteúdo inesperado ou mutex ocupado falham fechado.
+O escritor de recibos continua exatamente com o mesmo mecanismo; todos
+os outros gates devem ser revalidados antes de cards e cada escrita.

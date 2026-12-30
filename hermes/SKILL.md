@@ -91,6 +91,30 @@ Não use esse helper em dispatch manual ou após início da escrita; não
 durma em loop, não remova locks, não altere agenda nem repita publicação.
 <!-- v1-publisher-overlap-recheck:end -->
 
+<!-- v1-receipt-mutex-admission:start -->
+**Mutex do recibo antes de cards:** `work/.editorial-cycle-receipt.lock` é
+um arquivo persistente criado pelo escritor de recibos com `flock`.
+Existência, tamanho zero ou idade do arquivo não comprovam trava ocupada.
+Não apague, renomeie, recrie ou edite esse arquivo. Se ele for apontado como
+impedimento numa admissão natural já `self_only`, execute UMA consulta:
+
+```bash
+.venv/bin/python hermes/editorial-cron-admission.py --probe-receipt-mutex
+```
+
+A consulta testa `flock` exclusivo não bloqueante no inode existente,
+sem escrever ou criar arquivo, e fecha seu próprio descritor imediatamente.
+`receipt_mutex_available` ou `receipt_mutex_absent` removem apenas a
+interpretação errada de que o arquivo por si só veta o ciclo. Não são
+autorização de escrita: confirme de novo `self_only`, escritores reais,
+recibos ou gravações não conciliados, locks dos posts, proteção de época
+e margem do Publisher. Se todos permitirem, continue a mesma sessão em
+`cards --compact`; o escritor oficial continua adquirindo seu próprio
+`flock`. `blocked` ou `unknown` exigem `NO_TRIGGER` com motivo.
+Não use a consulta para liberar locks de posts ou transações interrompidas,
+nem trate ausência de FD como prova de reconciliação.
+<!-- v1-receipt-mutex-admission:end -->
+
 O cron editorial restaura o fluxo V1 por comandos explícitos e idempotentes:
 
 ```bash

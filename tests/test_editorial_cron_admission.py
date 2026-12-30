@@ -278,3 +278,138 @@ def test_no_publisher_evidence_never_becomes_success(overlap):
     assert result["status"] == "unknown"
     assert sleeps == []
     assert not overlap[2].exists()
+
+# Receipt mutex is a persistent inode, not a durable post/transaction fence.
+probe_receipt_mutex = runpy.run_path(str(HELPER))["probe_receipt_mutex"]
+
+
+def test_receipt_mutex_absence_does_not_create_files(tmp_path):
+    assert probe_receipt_mutex(tmp_path) == {"status": "receipt_mutex_absent"}
+    assert not (tmp_path / "work").exists()
+    (tmp_path / "work").mkdir()
+    assert probe_receipt_mutex(tmp_path) == {"status": "receipt_mutex_absent"}
+    assert not list((tmp_path / "work").iterdir())
+
+
+def test_actual_receipt_writer_leaves_available_mutex_without_changing_inode(tmp_path, monkeypatch):
+    from unicornio_editor import v1_cycle_receipt as receipt
+
+    monkeypatch.setenv("HERMES_SESSION_ID", "local-fixture-cycle")
+    monkeypatch.setattr(receipt, "_checked_out_revision", lambda _: None)
+    invocation = receipt.start_v1_cycle_stage(tmp_path, "cards")
+    assert invocation
+    path = tmp_path / "work" / ".editorial-cycle-receipt.lock"
+    before = path.stat()
+    assert before.st_size == 0
+    original_receipt = next((tmp_path / "work").glob("editorial-cycle-*.json"))
+    content = original_receipt.read_bytes()
+    assert probe_receipt_mutex(tmp_path) == {"status": "receipt_mutex_available"}
+    after = path.stat()
+    assert (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns) == (
+        before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns)
+    assert original_receipt.read_bytes() == content
+    # The real writer still acquires and releases its own lock after the probe.
+    receipt.record_v1_cycle_stage(tmp_path, "cards", invocation, {"cards": []})
+    assert probe_receipt_mutex(tmp_path) == {"status": "receipt_mutex_available"}
+    assert path.stat().st_ino == before.st_ino
+
+
+def test_held_flock_is_blocked_without_releasing_another_writer(tmp_path):
+    import fcntl
+
+    work = tmp_path / "work"
+    work.mkdir()
+    path = work / ".editorial-cycle-receipt.lock"
+    with path.open("a+b") as writer:
+        fcntl.flock(writer, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        assert probe_receipt_mutex(tmp_path) == {"status": "blocked", "reason": "receipt_mutex_busy"}
+        with path.open("rb") as independent:
+            with pytest.raises(BlockingIOError):
+                fcntl.flock(independent, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    assert probe_receipt_mutex(tmp_path) == {"status": "receipt_mutex_available"}
+
+
+@pytest.mark.parametrize("kind", ["symlink", "directory", "fifo", "nonempty"])
+def test_unknown_receipt_mutex_path_is_not_touched(tmp_path, kind):
+    import os
+
+    work = tmp_path / "work"
+    work.mkdir()
+    path = work / ".editorial-cycle-receipt.lock"
+    if kind == "symlink":
+        target = tmp_path / "other"
+        target.write_text("untouched")
+        path.symlink_to(target)
+    elif kind == "directory":
+        path.mkdir()
+    elif kind == "fifo":
+        os.mkfifo(path)
+    else:
+        path.write_text("unexpected marker")
+    original = path.lstat()
+    assert probe_receipt_mutex(tmp_path)["status"] == "unknown"
+    assert path.lstat().st_ino == original.st_ino
+    assert path.lstat().st_size == original.st_size
+
+
+def test_symlinked_work_directory_is_unknown(tmp_path):
+    outside = tmp_path / "other"
+    outside.mkdir()
+    marker = outside / ".editorial-cycle-receipt.lock"
+    marker.touch()
+    (tmp_path / "work").symlink_to(outside, target_is_directory=True)
+    assert probe_receipt_mutex(tmp_path)["status"] == "unknown"
+    assert marker.exists()
+
+
+def test_receipt_mutex_cli_requires_live_self_admission(ledger, tmp_path):
+    import shutil
+
+    home, _, executions = ledger
+    checkout = tmp_path / "checkout"
+    (checkout / "hermes").mkdir(parents=True)
+    helper = checkout / "hermes" / HELPER.name
+    shutil.copy2(HELPER, helper)
+    (home / "cron" / "jobs.json").write_text(json.dumps({"jobs": [{
+        "id": JOB, "name": "UnicornioHater editorial pending", "workdir": str(checkout),
+    }]}))
+    work = checkout / "work"
+    work.mkdir()
+    path = work / ".editorial-cycle-receipt.lock"
+    path.touch()
+
+    def run(session):
+        result = subprocess.run(
+            [sys.executable, str(helper), "--probe-receipt-mutex"],
+            env={"HERMES_HOME": str(home), "HERMES_SESSION_ID": session},
+            capture_output=True, text=True, check=False,
+        )
+        return result.returncode, json.loads(result.stdout)
+
+    assert run(SESSION) == (0, {"status": "receipt_mutex_available"})
+    assert run("") == (1, {"status": "unknown", "reason": "cron_session_unverified"})
+    sql(executions, "UPDATE executions SET status='completed' WHERE id=?", (OWN,))
+    assert run(SESSION)[0] == 1
+    assert path.exists() and path.stat().st_size == 0
+
+
+def test_receipt_mutex_replaced_during_probe_fails_closed(tmp_path, monkeypatch):
+    import fcntl
+
+    work = tmp_path / "work"
+    work.mkdir()
+    path = work / ".editorial-cycle-receipt.lock"
+    path.touch()
+    old = work / "previous-inode"
+    real_flock = fcntl.flock
+
+    def replace_after_lock(fd, operation):
+        real_flock(fd, operation)
+        path.rename(old)
+        path.touch()
+
+    monkeypatch.setattr(fcntl, "flock", replace_after_lock)
+    assert probe_receipt_mutex(tmp_path) == {
+        "status": "unknown", "reason": "receipt_mutex_inode_changed"}
+    assert old.exists() and path.exists()
+    assert old.stat().st_ino != path.stat().st_ino
