@@ -149,3 +149,61 @@ def test_partial_card_reads_working_draft_instead_of_old_wordpress_html(tmp_path
     assert card["working_images"]["valid"] == 4
     assert card["working_images"]["missing"] == 0
     assert card["fix"]["find_inline_images"] == 0
+
+
+def test_partial_card_upward_quota_drift_is_selected_without_mutating_manifest(tmp_path: Path):
+    # Production-shaped count drift: the old checkpoint says 2/0/2, but
+    # the working draft is a long article and its actual quota is four.
+    post = {
+        "id": 42,
+        "status": "pending",
+        "date": "2026-10-01T00:00:00",
+        "title": {"raw": "Control Resonant recebe novidades"},
+        "content": {"raw": "<p>Versão antiga sem imagens.</p>"},
+        "featured_media": 7,
+        "meta": {
+            "_hermes_state": "partial",
+            "_hermes_partial_kind": "inline_missing",
+            "_hermes_media_required": "2",
+            "_hermes_media_completed": "0",
+            "_hermes_media_missing": "2",
+            "_hermes_next_retry_at": "",
+        },
+    }
+
+    class Client:
+        def list_pending(self, **kwargs):
+            return [post]
+
+        def get_media(self, media_id):
+            return {"id": media_id, "source_url": "https://wp.test/featured.webp",
+                    "title": {"rendered": "Control Resonant"}, "alt_text": "Control Resonant",
+                    "media_details": {"width": 1280, "height": 720}}
+
+    directory = tmp_path / "backups" / "42"
+    directory.mkdir(parents=True)
+    manifest = directory / "editorial.partial.json"
+    manifest.write_text(
+        '{"state":"partial","kind":"media","required":2,"completed":0,"missing":2,'
+        '"accepted_media":[],"featured":{"status":"valid","media_id":7}}'
+    )
+    before = manifest.read_bytes()
+    body = _four_image_article().split("[caption]", 1)[0]
+    draft = directory / "editorial.draft.json"
+    draft.write_text(__import__("json").dumps({"cleaned_html": body}))
+    draft_before = draft.read_bytes()
+
+    report = build_cards(Client(), Config("wordpress", "http://wp.test", "/wp-json/wp/v2"), tmp_path, per_page=1)
+    card = report["cards"][0]
+    assert report["count"] == 1
+    assert card["id"] == 42
+    assert card["state"] == "partial"
+    assert card["blocked"] is False
+    assert card["partial_media_drift"] == {
+        "stored": {"required": 2, "completed": 0, "missing": 2},
+        "derived": {"required": 4, "completed": 0, "missing": 4},
+    }
+    assert card["fix"]["find_inline_images"] == 4
+    assert manifest.read_bytes() == before
+    assert draft.read_bytes() == draft_before
+    assert post["meta"]["_hermes_state"] == "partial"

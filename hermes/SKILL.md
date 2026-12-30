@@ -191,6 +191,20 @@ Não encerre com `work_remaining` só por uma recusa individual ou pela ausênci
 de um marcador opcional. Preserve as regras do teto, tempo, backoff e integridade.
 <!-- v1-prepared-continuation:end -->
 
+<!-- v1-partial-count-drift:start -->
+`partial_media_drift` em um card PARTIAL é **somente diagnóstico de
+contagem**, não é uma recusa de preparo nem prova de alteração da fonte.
+Use `partial_progress` / `working_images` para enxergar o déficit recalculado.
+Exemplo: stored 2/0/2 e derived 4/0/4 significa que a cota atual precisa de
+quatro imagens, não que o post está bloqueado. Se o card continuar elegível,
+execute `prepare-batch` normalmente; não abandone o ID nem encerre o ciclo
+por esse diagnóstico. O preparo oficial verifica identidade do rascunho,
+vínculo dos anexos, revisão da fonte, estado, quarentena, cooldown e lock.
+Uma recusa real do preparo, incluindo `partial_resume_source_changed` ou
+`partial_resume_unbound`, continua obrigatória. Não edite o manifesto,
+não modifique a cota e não conte a projeção como READY.
+<!-- v1-partial-count-drift:end -->
+
 <!-- v1-cycle-receipt:start -->
 Ao encerrar a **sessão inteira** (não após cada microlote), registre o motivo com
 `unicornio-editor editorial-cycle-finish --reason MOTIVO --root .`. Use

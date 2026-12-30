@@ -46,6 +46,14 @@ mídia só é encerrada depois de confirmação REST do manifesto, hash, status
 e conteúdo. Um upload histórico sem registro transacional não se torna
 aprovado por estar na biblioteca.
 
+### Divergência numérica de mídia nos cards
+
+`partial_media_drift` compara a contagem persistida com a derivada do HTML
+de trabalho e dos registros de mídia. É telemetria, não um gate de admissão.
+Para um card elegível, execute o preparo oficial e consuma seu resultado;
+a verificação de identidade da retomada e a cota do HTML atual continuam
+obrigatórias. Não edite nem descarte checkpoints para zerar a divergência.
+
 ## Preparação de estrutura antes da mídia no V1
 
 O envelope editorial pode sinalizar uma divergência observada entre a

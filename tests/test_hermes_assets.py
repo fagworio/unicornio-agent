@@ -48,6 +48,25 @@ class HermesAssetsTests(unittest.TestCase):
         ):
             self.assertIn(item, section)
 
+    def test_partial_media_count_drift_is_not_an_admission_veto(self):
+        skill = (ROOT / "hermes" / "SKILL.md").read_text()
+        start = "<!-- v1-partial-count-drift:start -->"
+        end = "<!-- v1-partial-count-drift:end -->"
+        self.assertEqual(skill.count(start), 1)
+        self.assertEqual(skill.count(end), 1)
+        section = " ".join(skill.split(start)[1].split(end)[0].split())
+        for item in (
+            "`partial_media_drift`",
+            "somente diagnóstico de contagem",
+            "stored 2/0/2 e derived 4/0/4",
+            "execute `prepare-batch` normalmente",
+            "partial_resume_source_changed",
+            "partial_resume_unbound",
+            "Não edite o manifesto",
+            "não conte a projeção como READY",
+        ):
+            self.assertIn(item, section)
+
     def test_wordpress_meta_exposes_publish_operation_identity(self):
         content = (ROOT / "wp" / "mu-plugins" / "unicornio-rest-meta.php").read_text()
         self.assertIn("'_ai_editor_publish_operation_id'", content)
