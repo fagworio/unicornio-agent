@@ -583,6 +583,9 @@ class EnrichmentMemoTests(unittest.TestCase):
                 "images_in_page": 0,
             },
         ), mock.patch(
+            "unicornio_editor.media.source_resolver._buscador_padrao",
+            return_value=[],
+        ) as search_pages, mock.patch(
             "unicornio_editor.media.evidence.dedupe_by_phash",
             side_effect=lambda aprovados, rejeitados, **kwargs: (aprovados, rejeitados),
         ):
@@ -591,6 +594,7 @@ class EnrichmentMemoTests(unittest.TestCase):
             )
 
         assert not approved
+        search_pages.assert_called()
         assert not rejected
         assert len(deferred) == 1
         evidence = deferred[0]["evidence"]
@@ -616,6 +620,9 @@ class EnrichmentMemoTests(unittest.TestCase):
                 "images_in_page": 0,
             },
         ), mock.patch(
+            "unicornio_editor.media.source_resolver._buscador_padrao",
+            return_value=[],
+        ) as search_pages, mock.patch(
             "unicornio_editor.media.evidence.dedupe_by_phash",
             side_effect=lambda approved, rejected, **kwargs: (approved, rejected),
         ):
@@ -623,6 +630,7 @@ class EnrichmentMemoTests(unittest.TestCase):
                 [candidate], subject="Redfall", termo="redfall"
             )
 
+        search_pages.assert_called()
         assert not rejected
         assert len(deferred) == 1
         assert deferred[0]["failure_stage"] == "source_page_fetch"
