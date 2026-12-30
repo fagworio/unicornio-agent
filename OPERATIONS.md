@@ -577,3 +577,20 @@ manifesto em outro HTML e não exclua os anexos para contornar o bloqueio.
 O caminho incremental com prova de identidade permanece separado e admite
 correção legítima com revalidação. Uma releitura posterior do caso clássico
 pode voltar a sinalizar a revisão, mas não consome nova tentativa editorial.
+
+
+### Sobreposição breve do Publisher antes de cards V1
+
+O ciclo natural das 18h de 30/12/2026 encerrou com NO_TRIGGER ao consultar
+uma execução Publisher ainda running; ela terminou aproximadamente 1,5 s
+depois. O helper existente admite uma única rechecagem limitada da execução
+identificada, somente após self_only, quando o único impedimento observado
+é essa execução e há margem para espera e a próxima etapa segura. O comando
+`--wait-publisher-execution` usa ledger somente leitura, identidade da
+sessão e catálogo, período máximo de 60 s (timeout externo de 75 s).
+`publisher_completed` não prova ausência de escritor ou reconciliação
+de uma gravação anterior: repetir todos os gates independentes antes
+de cards e das escritas. Estado incerto, outro Publisher, falha/timeout
+ou falta de margem permanecem bloqueados. O comando padrão e os crons
+não mudam; nenhum replay, alteração no Publisher ou flexibilização da
+qualidade editorial.

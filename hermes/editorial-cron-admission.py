@@ -7,19 +7,25 @@ import os
 from pathlib import Path
 import re
 import sqlite3
+import time
 
 SESSION = re.compile(r"local-[0-9a-f]{64}")
 EXECUTION = re.compile(r"[0-9a-f]{32}")
 JOB_ID = re.compile(r"[A-Za-z0-9_-]+")
 EDITORIAL_NAME = "UnicornioHater editorial pending"
+PUBLISHER_NAME = "UnicornioHater publicacao"
+PUBLISHER_WAIT_SECONDS = 60
+PUBLISHER_POLL_SECONDS = 5
 
 
 def read_only(path: Path) -> sqlite3.Connection:
     return sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True, timeout=2)
 
 
-def catalog_job_id(home: Path, root: Path) -> str | None:
-    """Resolve the installed Editorial job independently of the caller's session."""
+def catalog_job_id(
+    home: Path, root: Path | None, *, name: str = EDITORIAL_NAME
+) -> str | None:
+    """Resolve a unique installed job; Editorial also requires its workdir."""
     try:
         catalog = json.loads((home / "cron" / "jobs.json").read_text(encoding="utf-8"))
     except (OSError, ValueError):
@@ -31,8 +37,8 @@ def catalog_job_id(home: Path, root: Path) -> str | None:
         job.get("id")
         for job in jobs
         if isinstance(job, dict)
-        and job.get("name") == EDITORIAL_NAME
-        and job.get("workdir") == str(root)
+        and job.get("name") == name
+        and (root is None or job.get("workdir") == str(root))
     ]
     if len(matches) == 1 and isinstance(matches[0], str) and JOB_ID.fullmatch(matches[0]):
         return matches[0]
@@ -75,21 +81,83 @@ def check(home: Path, job_id: str, session_id: str) -> dict:
     # This is not a lock or authorization to write: other editorial fences still apply.
     return {"status": "self_only", "execution_id": own}
 
+def wait_publisher(
+    home: Path, root: Path, job_id: str, session_id: str, execution_id: str,
+    *, clock=time.monotonic, pause=time.sleep,
+) -> dict:
+    """Recheck one observed Publisher execution, never acquire a write lock."""
+    if not EXECUTION.fullmatch(execution_id):
+        return {"status": "unknown", "reason": "publisher_execution_id_invalid"}
+    publisher = catalog_job_id(home, None, name=PUBLISHER_NAME)
+    if publisher is None or publisher == job_id:
+        return {"status": "unknown", "reason": "publisher_catalog_unverified"}
+    deadline = clock() + PUBLISHER_WAIT_SECONDS
+    own = None
+    while True:
+        if (
+            catalog_job_id(home, root) != job_id
+            or catalog_job_id(home, None, name=PUBLISHER_NAME) != publisher
+        ):
+            return {"status": "unknown", "reason": "cron_catalog_changed"}
+        admission = check(home, job_id, session_id)
+        if admission["status"] != "self_only":
+            return admission
+        if own is not None and own != admission["execution_id"]:
+            return {"status": "unknown", "reason": "cron_execution_changed"}
+        own = admission["execution_id"]
+        try:
+            with closing(read_only(home / "cron" / "executions.db")) as ledger:
+                ledger.execute("BEGIN")
+                row = ledger.execute(
+                    "SELECT status FROM executions WHERE id = ? AND job_id = ?",
+                    (execution_id, publisher),
+                ).fetchall()
+                active = ledger.execute(
+                    "SELECT id FROM executions WHERE job_id = ? "
+                    "AND status IN ('claimed', 'running')", (publisher,),
+                ).fetchall()
+        except (OSError, sqlite3.Error):
+            return {"status": "unknown", "reason": "publisher_evidence_unavailable"}
+        if len(row) != 1:
+            return {"status": "unknown", "reason": "publisher_execution_unverified"}
+        if any(item[0] != execution_id for item in active):
+            return {"status": "blocked", "reason": "another_publisher_execution"}
+        if clock() >= deadline:
+            return {"status": "blocked", "reason": "publisher_wait_exhausted"}
+        if row[0][0] == "completed" and not active:
+            # The caller still has to recheck all independent mutation guards.
+            return {
+                "status": "publisher_completed",
+                "execution_id": execution_id,
+                "editorial_execution_id": own,
+            }
+        if row[0][0] not in ("claimed", "running"):
+            return {"status": "blocked", "reason": "publisher_terminal_uncertain"}
+        pause(min(PUBLISHER_POLL_SECONDS, max(0, deadline - clock())))
+
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--job-id", help="assert the installed Editorial job ID")
+    parser.add_argument("--wait-publisher-execution", help="bounded read-only recheck of the observed Publisher execution")
     args = parser.parse_args()
     home = Path(os.environ.get("HERMES_HOME") or Path.home() / ".hermes")
-    job_id = catalog_job_id(home, Path(__file__).resolve().parents[1])
+    root = Path(__file__).resolve().parents[1]
+    job_id = catalog_job_id(home, root)
     if job_id is None:
         result = {"status": "unknown", "reason": "cron_catalog_unverified"}
     elif args.job_id is not None and args.job_id != job_id:
         result = {"status": "unknown", "reason": "cron_job_argument_mismatch"}
+    elif args.wait_publisher_execution is not None:
+        result = wait_publisher(
+            home, root, job_id, os.environ.get("HERMES_SESSION_ID", ""),
+            args.wait_publisher_execution,
+        )
     else:
         result = check(home, job_id, os.environ.get("HERMES_SESSION_ID", ""))
     print(json.dumps(result))
-    return 0 if result["status"] == "self_only" else 1
+    expected = "publisher_completed" if args.wait_publisher_execution is not None else "self_only"
+    return 0 if result["status"] == expected else 1
 
 
 if __name__ == "__main__":

@@ -67,6 +67,22 @@ class HermesAssetsTests(unittest.TestCase):
         ):
             self.assertIn(item, section)
 
+    def test_publisher_overlap_recheck_preserves_guards(self):
+        skill = (ROOT / "hermes" / "SKILL.md").read_text()
+        start = "<!-- v1-publisher-overlap-recheck:start -->"
+        end = "<!-- v1-publisher-overlap-recheck:end -->"
+        self.assertEqual(skill.count(start), 1)
+        self.assertEqual(skill.count(end), 1)
+        section = " ".join(skill.split(start)[1].split(end)[0].split())
+        for item in (
+            "cron natural", "self_only", "único impedimento", "UMA vez",
+            "timeout 75s", "--wait-publisher-execution", "60 s",
+            "não é autorização de escrita", "escritores reais", "gravação não conciliada",
+            "locks", "proteção de época", "margem real", "NO_TRIGGER",
+            "Não use esse helper em dispatch manual", "não altere agenda",
+        ):
+            self.assertIn(item, section)
+
     def test_wordpress_meta_exposes_publish_operation_identity(self):
         content = (ROOT / "wp" / "mu-plugins" / "unicornio-rest-meta.php").read_text()
         self.assertIn("'_ai_editor_publish_operation_id'", content)

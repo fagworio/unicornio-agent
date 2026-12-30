@@ -67,6 +67,30 @@ observado, com horário e margem quando aplicáveis; não atribua timeout
 a um comando que retornou normalmente.
 <!-- v1-natural-deadline:end -->
 
+<!-- v1-publisher-overlap-recheck:start -->
+**Sobreposição breve do Publisher no cron natural:** se `self_only` já foi
+comprovado e o único impedimento é uma execução identificada do Publisher
+em `claimed` ou `running`, não declare `NO_TRIGGER` imediatamente. Somente
+se houver margem para até 75 s de espera mais a próxima etapa segura,
+execute UMA vez, usando o ID real observado (32 caracteres hexadecimais):
+
+```bash
+timeout 75s .venv/bin/python hermes/editorial-cron-admission.py --wait-publisher-execution EXECUTION_ID
+```
+
+O helper aguarda no máximo 60 s de relógio monotônico, com consultas somente
+leitura, verificando a identidade da própria execução, o catálogo e o
+terminal `completed` da execução do Publisher. `publisher_completed` não
+é autorização de escrita: revalide `self_only`, escritores reais (inclusive
+SEO), gravação não conciliada, locks, proteção de época e margem real antes
+de `cards` e antes de cada etapa que possa gravar. Se todos os gates
+permitirem, continue a mesma sessão em `cards --compact`, sem novo cron.
+Qualquer `blocked`, `unknown`, timeout, outro Publisher ativo, efeito
+incerto ou margem insuficiente encerra com `NO_TRIGGER` e motivo explícito.
+Não use esse helper em dispatch manual ou após início da escrita; não
+durma em loop, não remova locks, não altere agenda nem repita publicação.
+<!-- v1-publisher-overlap-recheck:end -->
+
 O cron editorial restaura o fluxo V1 por comandos explícitos e idempotentes:
 
 ```bash

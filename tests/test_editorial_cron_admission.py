@@ -143,3 +143,138 @@ def test_cli_does_not_trust_the_catalog_without_live_own_execution(installed_job
     _, _, executions = ledger
     sql(executions, "UPDATE executions SET status = 'completed'")
     assert invoke(home) == (1, {"status": "unknown", "reason": "cron_execution_not_running"})
+
+# The bounded wait is opt-in; the default CLI and unrelated job semantics stay intact.
+wait_publisher = runpy.run_path(str(HELPER))["wait_publisher"]
+PUB = "publisher"
+PUB_EXECUTION = "d" * 32
+
+
+@pytest.fixture
+def overlap(installed_job, ledger):
+    home, catalog, entry = installed_job
+    _, _, executions = ledger
+    pub = {"id": PUB, "name": "UnicornioHater publicacao"}
+    catalog.write_text(json.dumps({"jobs": [entry, pub]}))
+    sql(executions, "INSERT INTO executions VALUES (?, 'running', ?)",
+        (PUB_EXECUTION, PUB))
+    return home, catalog, executions
+
+
+def fake_wait(overlap, change=lambda *_: None):
+    home, catalog, executions = overlap
+    elapsed = [0]
+    sleeps = []
+
+    def pause(seconds):
+        sleeps.append(seconds)
+        elapsed[0] += seconds
+        change(catalog, executions, len(sleeps))
+
+    result = wait_publisher(home, HELPER.parents[1], JOB, SESSION, PUB_EXECUTION,
+                            clock=lambda: elapsed[0], pause=pause)
+    return result, sleeps
+
+
+def test_publisher_finishes_during_short_wait(overlap):
+    def finish(_, executions, count):
+        assert count == 1
+        sql(executions, "UPDATE executions SET status='completed' WHERE id=?",
+            (PUB_EXECUTION,))
+
+    result, sleeps = fake_wait(overlap, finish)
+    assert result == {"status": "publisher_completed", "execution_id": PUB_EXECUTION,
+                      "editorial_execution_id": OWN}
+    assert sleeps == [5]
+
+
+def test_wait_is_bounded_when_publisher_remains_running(overlap):
+    result, sleeps = fake_wait(overlap)
+    assert result == {"status": "blocked", "reason": "publisher_wait_exhausted"}
+    assert sum(sleeps) == 60
+
+
+def test_publisher_already_completed_returns_without_wait(overlap):
+    sql(overlap[2], "UPDATE executions SET status='completed' WHERE id=?", (PUB_EXECUTION,))
+    result, sleeps = fake_wait(overlap)
+    assert result["status"] == "publisher_completed"
+    assert sleeps == []
+    assert invoke(overlap[0], "--wait-publisher-execution", PUB_EXECUTION) == (0, result)
+
+
+@pytest.mark.parametrize("status", ["failed", "cancelled", "interrupted", "unknown"])
+def test_uncertain_publisher_terminal_does_not_release(overlap, status):
+    sql(overlap[2], "UPDATE executions SET status=? WHERE id=?", (status, PUB_EXECUTION))
+    result, sleeps = fake_wait(overlap)
+    assert result == {"status": "blocked", "reason": "publisher_terminal_uncertain"}
+    assert sleeps == []
+
+
+def test_publisher_execution_must_be_observed_and_match_catalog(overlap):
+    sql(overlap[2], "UPDATE executions SET job_id='other' WHERE id=?", (PUB_EXECUTION,))
+    result, sleeps = fake_wait(overlap)
+    assert result["reason"] == "publisher_execution_unverified"
+    assert sleeps == []
+
+
+def test_another_publisher_appearing_during_wait_blocks(overlap):
+    def new_run(_, executions, count):
+        sql(executions, "UPDATE executions SET status='completed' WHERE id=?",
+            (PUB_EXECUTION,))
+        sql(executions, "INSERT INTO executions VALUES (?, 'claimed', ?)", (OTHER, PUB))
+
+    result, sleeps = fake_wait(overlap, new_run)
+    assert result["reason"] == "another_publisher_execution"
+    assert sleeps == [5]
+
+
+def test_own_cron_ended_during_publisher_wait_blocks(overlap):
+    def stop_own(_, executions, count):
+        sql(executions, "UPDATE executions SET status='completed' WHERE id=?", (OWN,))
+
+    result, sleeps = fake_wait(overlap, stop_own)
+    assert result["reason"] == "cron_execution_not_running"
+    assert sleeps == [5]
+
+
+def test_own_cron_competitor_during_publisher_wait_blocks(overlap):
+    def another_editorial(_, executions, count):
+        sql(executions, "INSERT INTO executions VALUES (?, 'claimed', ?)", (OTHER, JOB))
+
+    result, sleeps = fake_wait(overlap, another_editorial)
+    assert result["reason"] == "another_cron_execution"
+    assert sleeps == [5]
+
+
+def test_catalog_changed_during_publisher_wait_blocks(overlap):
+    def change_catalog(catalog, _, count):
+        catalog.write_text('{"jobs": []}')
+
+    result, sleeps = fake_wait(overlap, change_catalog)
+    assert result["reason"] == "cron_catalog_changed"
+    assert sleeps == [5]
+
+
+def test_duplicate_publisher_catalog_is_unknown(overlap):
+    _, catalog, _ = overlap
+    data = json.loads(catalog.read_text())
+    data["jobs"].append({**data["jobs"][-1], "id": "duplicate"})
+    catalog.write_text(json.dumps(data))
+    result, sleeps = fake_wait(overlap)
+    assert result["reason"] == "publisher_catalog_unverified"
+    assert sleeps == []
+
+
+def test_bad_id_is_fail_closed_and_manual_session_is_not_admitted(overlap):
+    assert invoke(overlap[0], "--wait-publisher-execution", "unknown") == (
+        1, {"status": "unknown", "reason": "publisher_execution_id_invalid"})
+    assert invoke(overlap[0], "--wait-publisher-execution", PUB_EXECUTION, session="") == (
+        1, {"status": "unknown", "reason": "cron_session_unverified"})
+
+
+def test_no_publisher_evidence_never_becomes_success(overlap):
+    overlap[2].unlink()
+    result, sleeps = fake_wait(overlap)
+    assert result["status"] == "unknown"
+    assert sleeps == []
+    assert not overlap[2].exists()
