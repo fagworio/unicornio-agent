@@ -871,3 +871,35 @@ def test_cooperative_apply_does_not_start_post_without_time(tmp_path, configure)
     assert output["remaining_post_ids"] == [1, 2]
     assert not output["posts"]
     assert not (tmp_path / "work/locks").exists()
+
+
+def test_prepare_does_not_admit_two_new_contexts_with_one_touch_slot(tmp_path, configure, monkeypatch):
+    from dataclasses import replace
+    from unicornio_editor import session_budget
+
+    monkeypatch.setenv("HERMES_SESSION_ID", "bounded-prepare")
+    cfg = replace(configure, max_posts_touched_per_run=10)
+    client = Client({1: make(1), 2: make(2)})
+    for pid in range(100, 109):
+        session_budget.record_touch(tmp_path, pid, cfg)
+    result = prepare_batch(client, cfg, tmp_path, [1, 2])
+    assert [row["status"] for row in result["items"]] == ["prepared", "deferred"]
+    assert result["items"][1]["error_code"] == "prepare_session_capacity_deferred"
+    assert result["next_step"]["post_ids"] == [1]
+    assert session_budget.status(tmp_path, cfg)["remaining_posts"] == 1
+
+
+def test_blocked_first_prepare_does_not_consume_sibling_capacity(tmp_path, configure, monkeypatch):
+    from dataclasses import replace
+    from unicornio_editor import session_budget
+
+    monkeypatch.setenv("HERMES_SESSION_ID", "bounded-prepare-lock")
+    cfg = replace(configure, max_posts_touched_per_run=10)
+    client = Client({1: make(1), 2: make(2)})
+    for pid in range(100, 109):
+        session_budget.record_touch(tmp_path, pid, cfg)
+    with LockManager(tmp_path / "work" / "locks", ttl=900).acquire(1):
+        result = prepare_batch(client, cfg, tmp_path, [1, 2])
+    assert [row["status"] for row in result["items"]] == ["lock_blocked", "prepared"]
+    assert result["next_step"]["post_ids"] == [2]
+    assert session_budget.status(tmp_path, cfg)["remaining_posts"] == 1

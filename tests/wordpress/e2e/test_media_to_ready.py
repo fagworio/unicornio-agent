@@ -3483,3 +3483,71 @@ def test_v1_apply_time_deferral_keeps_uploaded_asset_and_advances_sibling(wordpr
             "post_id": first_id, "retained_media_id": retained["media_id"],
             "released_lock": True, "sibling_ready_post_id": sibling_id, "ready_readback": True,
         })
+
+
+def test_v1_blocked_generation_records_local_disposition_and_continues(wordpress_e2e_case, monkeypatch, capsys):
+    from unicornio_editor import cli, editorial_provider, session_budget
+
+    case = wordpress_e2e_case
+    blocked_id = case.post_id("v1_blocked_chain_first")
+    retry_id = case.post_id("v1_blocked_chain_retry")
+    next_id = case.post_id("v1_blocked_chain_next")
+    with ControlledSource() as source:
+        ready = _automatic_pipeline_editorial()
+        short = "<p>O estúdio apresentou detalhes confirmados sobre as plataformas e a nova aventura.</p>"
+        for pid in (blocked_id, retry_id, next_id):
+            case.client.update_post(pid, {
+                "title": f"Notícia de teste editorial {pid}", "content": {"raw": short},
+                "featured_media": 0, "meta": {"original_link": f"{source.base_url}/article", "_hermes_state": "new"},
+            })
+        cfg = _automatic_pipeline_config(case, source, next_id)
+        before = {pid: case.client.get_post(pid) for pid in (blocked_id, retry_id)}
+        monkeypatch.setenv("HERMES_SESSION_ID", "blocked-chain-rest")
+        prepared = prepare_batch(case.client, cfg, case.root, [blocked_id, retry_id],
+                                 batch_id="blocked-chain-rest")
+        assert prepared["prepared"] == 2
+        input_file = Path(prepared["editorial_input"])
+        input_sha = hashlib.sha256(input_file.read_bytes()).hexdigest()
+        output = input_file.with_name("editorial.output.json")
+        output.write_text(json.dumps({
+            "schema_version": 1, "batch_id": prepared["batch_id"], "source_input_sha256": input_sha,
+            "results": [
+                {"post_id": blocked_id, "status": "ok", "editorial": {**ready, "cleaned_html": short}},
+                {"post_id": retry_id, "status": "needs_retry", "reason": "Dados verificáveis insuficientes"},
+            ],
+        }))
+        editorial_provider._write_editorial_output_integrity(
+            output, batch_id=prepared["batch_id"], input_sha256=input_sha,
+        )
+        monkeypatch.setattr(cli, "_carregar_env_do_projeto", lambda: None)
+        monkeypatch.setattr(cli, "load_config", lambda: cfg)
+        monkeypatch.setattr(cli, "WordPressClient", lambda *_: case.client)
+        monkeypatch.setattr(editorial_provider, "urlopen", lambda *_a, **_k: pytest.fail("provider replay"))
+        monkeypatch.setattr(cli, "apply_editorial", lambda *_a, **_k: pytest.fail("implicit writer"))
+        rc = cli.main(["editorial-generate-batch", str(input_file), "--finalize-blocked", "--root", str(case.root)])
+        captured = capsys.readouterr()
+        assert rc == 0, captured.err
+        generated = json.loads(captured.out)
+        assert generated["media_input"]["status"] == "blocked"
+        assert generated["provider_requests"] == 0 and generated["next_step"] is None
+        report = generated["blocked_disposition"]["report"]
+        assert generated["blocked_disposition"]["status"] == "recorded", report
+        assert [(r["post_id"], r["status"]) for r in report["posts"]] == [
+            (blocked_id, "preflight_blocked"), (retry_id, "needs_retry"),
+        ]
+        assert report["posts"][0]["error_code"] == "insufficient_substantive_paragraphs"
+        assert report["session"]["posts_touched_count"] == 0
+        for pid in before:
+            actual = case.client.get_post(pid)
+            assert _snapshot(actual) == _snapshot(before[pid])
+            assert actual["meta"] == before[pid]["meta"]
+        assert (case.root / "backups" / str(retry_id) / "editorial.defer.json").exists()
+        assert not input_file.with_name("media.input.json").exists()
+        assert prepare_batch(case.client, cfg, case.root, [next_id])["prepared"] == 1
+        assert session_budget.status(case.root, cfg)["posts_touched_count"] == 0
+        case.observations.append({
+            "scenario": "v1_blocked_generation_continues",
+            "blocked_post_id": blocked_id, "retry_post_id": retry_id, "next_post_id": next_id,
+            "blocked_wp_unchanged": True, "retry_wp_unchanged": True,
+            "next_prepared": True, "posts_touched": 0, "provider_requests": 0,
+        })

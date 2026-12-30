@@ -487,3 +487,96 @@ def test_layout_classifier_cannot_relabel_v2_or_cooldown(
     assert existing_reason in report["posts"][0]["reason"]
     assert "error_code" not in report["posts"][0]
     assert not client.posts[1].updated
+
+
+def test_blocked_generation_disposes_before_next_microbatch_without_writer(tmp_path, monkeypatch, capsys):
+    from unicornio_editor import editorial_provider, session_budget
+
+    monkeypatch.setenv("HERMES_SESSION_ID", "blocked-continuation-test")
+    cfg = Config("wordpress", "http://wp.test", "/wp-json/wp/v2", media_source_policy="credit_only",
+                 dry_run=False, editorial_provider="openai", editorial_api_key="fixture",
+                 editorial_model="fixture", max_posts_touched_per_run=10)
+    posts = [post(1, AMBIGUOUS), post(2, PARAGRAPH * 8), post(3, PARAGRAPH * 8)]
+    for row in posts:
+        row["modified_gmt"] = "2026-12-30T09:00:00"
+    client = Client(posts)
+    for pid in (80, 81, 82):
+        session_budget.record_touch(tmp_path, pid, cfg)
+    prepared = prepare_batch(client, cfg, tmp_path, [1, 2])
+    source = Path(prepared["editorial_input"])
+    responses = [
+        result(1, AMBIGUOUS, f"{ALPHA}; {BETA}"),
+        {"post_id": 2, "status": "needs_retry", "reason": "Fatos verificáveis insuficientes"},
+    ]
+    calls = []
+
+    def reply(*_args, **_kwargs):
+        calls.append("provider")
+        return io.BytesIO(json.dumps({"choices": [{"message": {"content": json.dumps({
+            "batch_id": prepared["batch_id"], "results": responses,
+        })}}]}).encode())
+
+    monkeypatch.setattr(editorial_provider, "urlopen", reply)
+    monkeypatch.setattr(cli, "apply_editorial", lambda *_a, **_k: pytest.fail("implicit writer"))
+    monkeypatch.setattr(cli, "mark_uncertain", lambda *_a, **_k: pytest.fail("implicit escalation"))
+    code, generated = invoke(monkeypatch, capsys, cfg, client, tmp_path,
+                             "editorial-generate-batch", str(source), "--finalize-blocked")
+    assert code == 0, generated
+    assert generated["media_input"]["status"] == "blocked"
+    assert generated["next_step"] is None
+    disposition = generated["blocked_disposition"]
+    assert disposition["status"] == "recorded", disposition
+    assert [(row["post_id"], row["status"]) for row in disposition["report"]["posts"]] == [
+        (1, "preflight_blocked"), (2, "needs_retry"),
+    ]
+    assert disposition["report"]["posts"][0]["error_code"] == "multi_game_media_targets_unbound"
+    assert disposition["report"]["session"]["posts_touched_count"] == 3
+    assert disposition["report"]["session"]["remaining_posts"] == 7
+    assert not any(client.posts[pid].updated for pid in (1, 2, 3))
+    manifest = source.with_name("apply.manifest.json")
+    saved = manifest.read_bytes()
+    receipt = json.loads(next((tmp_path / "work").glob("editorial-cycle-*.json")).read_text())
+    assert receipt["apply_reported_post_ids"] == [1, 2]
+    assert receipt["applied_post_ids"] == []
+    assert receipt["remaining_post_ids"] == []
+    assert (tmp_path / "backups/2/editorial.defer.json").exists()
+    # Retry of the exact envelope is cheap and does not rewrite disposition.
+    code, replay = invoke(monkeypatch, capsys, cfg, client, tmp_path,
+                          "editorial-generate-batch", str(source), "--finalize-blocked")
+    assert code == 0 and replay["cached_output"]
+    assert replay["blocked_disposition"]["status"] == "reconcile"
+    assert manifest.read_bytes() == saved
+    assert calls == ["provider"]
+    assert prepare_batch(client, cfg, tmp_path, [3])["prepared"] == 1
+
+
+def test_local_disposition_never_falls_through_to_healthy_or_uncertain_writer(tmp_path, monkeypatch):
+    monkeypatch.setattr(cli, "apply_editorial", lambda *_a, **_k: pytest.fail("implicit writer"))
+    monkeypatch.setattr(cli, "mark_uncertain", lambda *_a, **_k: pytest.fail("implicit uncertain escalation"))
+    monkeypatch.setenv("HERMES_SESSION_ID", "disposition-only-negative")
+    cfg = Config("wordpress", "http://wp.test", "/wp-json/wp/v2", dry_run=False)
+    rows = [post(1, ORDINARY), post(2, PARAGRAPH * 8)]
+    rows[1]["meta"].update({"_hermes_state": "uncertain", "_hermes_attempts": 1})
+    client = Client(rows)
+    report = cli._apply_editorial_batch(client, cfg, tmp_path, {
+        "schema_version": 1, "batch_id": "disposition-negative",
+        "items": [
+            {"post_id": 1, "status": "ok", "editorial": payload(ORDINARY, ALPHA)},
+            {"post_id": 2, "status": "needs_retry", "reason": "Dados insuficientes"},
+        ],
+    }, disposition_only={1: "multi_game_media_targets_unbound"})
+    assert [(r["post_id"], r["status"]) for r in report["posts"]] == [(1, "deferred"), (2, "deferred")]
+    assert report["remaining_post_ids"] == [1, 2]
+    assert report["session"]["posts_touched_count"] == 0
+    assert not any(client.posts[pid].updated for pid in (1, 2))
+
+
+@pytest.mark.parametrize(("status", "path", "command"), [
+    ("required", "media.input.json", "media-resolve-batch"),
+    ("blocked", None, "apply-batch"),
+    ("not_required", None, "apply-batch"),
+])
+def test_generated_response_has_explicit_next_step(status, path, command):
+    report = {"output": "editorial.output.json", "media_input": {"status": status, "path": path}}
+    cli._set_generated_next_step(report)
+    assert report["next_step"] == {"command": command, "input_file": path or report["output"]}

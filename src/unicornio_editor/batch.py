@@ -2074,6 +2074,11 @@ def prepare_batch(
     seen: set[int] = set()
     lock_skips = session_budget.skipped_locked_posts(root, config)
     epoch = load_epoch_protection(root)
+    # Limit new model-facing work, not the writer's reserve/commit ledger.
+    # Only successful preparation occupies a local microbatch slot; a refusal
+    # leaves it available for the sibling. Existing touched/reserved IDs keep
+    # their established apply-time semantics and are not claimed here.
+    prepared_new = 0
 
     for post_id in requested:
         if post_id in seen:
@@ -2090,6 +2095,19 @@ def prepare_batch(
             items.append({
                 "post_id": post_id, "status": "lock_blocked", "error_code": "post_lock_blocked",
                 "wordpress_changed": False, "session_skipped": True,
+            })
+            continue
+        projection = session_budget.status(root, config)
+        remaining = projection["remaining_posts"]
+        uses_new_capacity = (
+            post_id not in projection["posts_touched"] and post_id not in projection["posts_reserved"]
+        )
+        if projection["context_budget_exceeded"] or (
+            uses_new_capacity and remaining is not None and prepared_new >= remaining
+        ):
+            items.append({
+                "post_id": post_id, "status": "deferred",
+                "error_code": "prepare_session_capacity_deferred", "wordpress_changed": False,
             })
             continue
         try:
@@ -2171,6 +2189,8 @@ def prepare_batch(
                     record_v1_prepared(root, lane, post_id, batch_id)
                 context = _model_facing_context(envelope)
                 contexts.append(context)
+                if uses_new_capacity:
+                    prepared_new += 1
                 items.append(
                     {
                         "post_id": post_id,

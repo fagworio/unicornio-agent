@@ -87,3 +87,11 @@ pré-validação sinaliza a fórmula genérica antes de buscar mídia. Ao corrig
 somente o texto e manter a identidade, um lote novo confirma o manifesto
 READY por REST, reutiliza as quatro URLs e não envia anexos outra vez.
 Reaplicar o mesmo lote é noop. O cenário não publica nem altera Publisher.
+
+### Continuidade de geração com mídia bloqueada
+
+O cenário `v1_blocked_generation_continues` usa o envelope editorial canônico
+com a integridade já verificada, um post bloqueado por layout e um irmão
+em retry. O CLI finaliza as recusas sem buscar mídia, sem invocar o provedor
+ou escrever no WordPress; confirma ambos por REST e prepara um terceiro post
+sem consumir o orçamento de toque. O caso usa o WordPress descartável.

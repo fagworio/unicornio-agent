@@ -73,7 +73,7 @@ O cron editorial restaura o fluxo V1 por comandos explícitos e idempotentes:
 unicornio-editor cards --compact --root .
 unicornio-editor prepare-batch POST_ID --root .
 # Use batch_id e editorial_input retornados pelo prepare-batch.
-unicornio-editor editorial-generate-batch "$EDITORIAL_INPUT" --root .
+unicornio-editor editorial-generate-batch "$EDITORIAL_INPUT" --root . --finalize-blocked
 # Somente se a resposta indicar media_input.status=required:
 unicornio-editor media-resolve-batch \
   work/batches/BATCH_ID/media.input.json --compact --root .
@@ -101,9 +101,19 @@ como divergência na contagem de itens ou falta de alvos seguros. Os outros post
 seguem normalmente. `media_input.partial_blocked` identifica posts com
 retomada não verificável; não regenere nem descarte o checkpoint para contornar
 o bloqueio. A retomada só de mídia reutiliza HTML e jogo do rascunho verificado.
-Se `media_input.status=blocked`, não rode
-busca de mídia; aplique o output original com `apply-batch` para registrar
-o bloqueio individual e deixar os demais seguirem. Não reescreva a entrada
+<!-- v1-blocked-disposition:start -->
+Se `media_input.status=blocked`, não rode busca de mídia. O comando
+`editorial-generate-batch --finalize-blocked` registra automaticamente as
+recusas revalidadas no mesmo lote, sem escrita no WordPress, sem upload e sem
+consumir o teto de tocados. Se `blocked_disposition.status=recorded`, não repita
+o apply: avance aos IDs restantes. Se `deferred`, preserve os IDs e avance
+somente se o relatório não contiver `stopped` ou falha global; não repita o
+lote nesta sessão. Se `reconcile`, preserve a evidência anterior, não reexecute
+o lote. Caso `explicit_apply_required`, use o `next_step` de apply original
+somente após os gates de admissão. Se não houve finalização, `next_step`
+determina mídia ou apply; não abra outro lote ignorando a etapa.
+<!-- v1-blocked-disposition:end -->
+Não reescreva a entrada
 ou invente títulos de seção para forçar a busca. Em `credit_only`, matérias
 com vários jogos e H2 próprios podem usar os parágrafos existentes como
 alvos de Vision, sem virar listas. A política estrita não é afrouxada.
@@ -167,7 +177,7 @@ migração administrativa explícita somente quando houver evidência segura.
 
 <!-- v1-prepared-continuation:start -->
 **Decisão do preparo:** se `prepare-batch` retornar `next_step.command=editorial-generate-batch`,
-execute essa etapa com `next_step.input_file` para o microlote já preparado.
+execute essa etapa com `next_step.input_file` e `--finalize-blocked` para o microlote já preparado.
 `editorial_mode=standard` é válido inclusive para um post PARTIAL sem mídia
 retida verificável para reutilizar. A ausência de `partial_resume`, `binding`,
 `resume_draft` ou `media_only_resume` **não** veta um item `prepared`. O código
@@ -230,7 +240,7 @@ sem confirmação da tentativa atual não libera a retomada.
   até o vencimento. Não faça retry em loop nem remova o marcador manualmente.
 - Depois do vencimento, retome o mesmo batch usando
   `work/batches/<resume_batch_id>/editorial.input.json` diretamente com
-  `editorial-generate-batch`; não rode `prepare-batch` de novo enquanto a
+  `editorial-generate-batch --finalize-blocked`; não rode `prepare-batch` de novo enquanto a
   retomada estiver pendente. Outro batch recebe
   `batch_resume_required`.
 - A saída editorial existente só é reutilizada quando seu hash de entrada,

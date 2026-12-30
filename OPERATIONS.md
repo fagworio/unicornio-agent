@@ -509,6 +509,21 @@ continua permitido; `next_action=reconcile` prevalece quando uma operação fico
 incerta. `resume` não autoriza replay de artefatos antigos: preserve a
 revalidação de identidade, elegibilidade, locks e o readback.
 
+### Continuação de microlote com mídia bloqueada
+
+O gerador CLI identifica a próxima etapa por `next_step`. No cron V1,
+use `editorial-generate-batch INPUT --root . --finalize-blocked`. Para uma
+projeção inteiramente bloqueada, o comando revalida a integridade do envelope
+e as recusas no WordPress atual, reaproveitando as disposições locais de
+`apply-batch`. Não executa upload, geração adicional, alteração no WordPress
+ou reserva de toque. Se uma recusa mudou ou um irmão necessita escrita, o
+registro marca o ID pendente para o fluxo normal; uma segunda passagem
+UNCERTAIN não pode escalar implicitamente. Evidência de apply anterior exige
+reconciliação, sem sobrescrever o recibo. Para projeções de mídia requerida ou
+dispensada, o fluxo de mídia/apply regular mantém todos os gates.
+O preparo admite até dois contextos e respeita a capacidade observada, sem
+reservar nem consumir o teto; só um contexto preparado conta no microlote.
+
 
 ### Prazo do apply V1
 

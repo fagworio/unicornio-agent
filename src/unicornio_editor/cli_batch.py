@@ -172,6 +172,7 @@ def _apply_editorial_batch(
     cycle_invocation: str | None = None,
     apply_deadline: float | None = None,
     receipt_apply_timings: dict[int, int] | None = None,
+    disposition_only: dict[int, str] | None = None,
 ) -> dict[str, Any]:
     """Apply a validated batch one post at a time.
 
@@ -216,6 +217,7 @@ def _apply_editorial_batch(
     outcomes: list[dict[str, Any]] = []
     stopped = ""
     remaining: list[int] = []
+    disposition_deferred: list[int] = []
     previous_batch = os.environ.get("UNICORNIO_BATCH_ID")
     previous_stage = os.environ.get("UNICORNIO_BATCH_STAGE")
     os.environ["UNICORNIO_BATCH_ID"] = batch_id
@@ -261,6 +263,21 @@ def _apply_editorial_batch(
                     "error": str(exc)[:240],
                 })
                 continue
+            if disposition_only is not None and str(item.get("status") or "ok") != "needs_retry":
+                # This mode is a local disposition, never permission to publish,
+                # upload, or apply an editorial. Re-evaluate the exact refusal
+                # on the current WordPress snapshot; a disappeared or changed
+                # refusal cannot authorise an implicit writer.
+                expected = disposition_only.get(post_id)
+                found = (item.get("media_assembly_error") or {}).get("error_code")
+                if not expected or found != expected:
+                    outcomes.append({
+                        "post_id": post_id, "status": "deferred",
+                        "error_code": "blocked_disposition_requires_fresh_prepare",
+                        "wordpress_changed": False, "retryable": True,
+                    })
+                    disposition_deferred.append(post_id)
+                    continue
             if str(item.get("status") or "ok") == "needs_retry":
                 retry_mode = str(item.get("retry_mode") or "")
                 try:
@@ -287,6 +304,16 @@ def _apply_editorial_batch(
                             and current_state.get("attempts", 0) >= 1
                             and retry_mode in {"uncertain_second_pass", ""}
                         ):
+                            if disposition_only is not None:
+                                # A second UNCERTAIN pass can write WordPress.
+                                # Leave it for the normal, explicitly admitted apply.
+                                outcomes.append({
+                                    "post_id": post_id, "status": "deferred",
+                                    "error_code": "blocked_disposition_requires_explicit_apply",
+                                    "wordpress_changed": False, "retryable": True,
+                                })
+                                disposition_deferred.append(post_id)
+                                continue
                             projection = session_budget.status(root, config)
                             owner_id = session_budget.current_owner_id()
                             allowed, projection = session_budget.reserve_touch(
@@ -522,6 +549,16 @@ def _apply_editorial_batch(
                         "action": "revise a estrutura editorial deste post sem reduzir a cota ou o espaçamento",
                     }),
                 })
+                continue
+            if disposition_only is not None:
+                # A disposition is allowed only through the refusal/retry
+                # branches above. Never fall through to reserve_touch or apply.
+                outcomes.append({
+                    "post_id": post_id, "status": "deferred",
+                    "error_code": "blocked_disposition_requires_fresh_prepare",
+                    "wordpress_changed": False, "retryable": True,
+                })
+                disposition_deferred.append(post_id)
                 continue
             try:
                 admissible, preflight_reason = _cli_mod().preflight_apply_candidate(
@@ -759,6 +796,7 @@ def _apply_editorial_batch(
     summary = {
         "schema_version": batch["schema_version"],
         "batch_id": batch_id,
+        **({"disposition_only": True} if disposition_only is not None else {}),
         "count": len(batch["items"]),
         "processed": len(outcomes),
         "ready": sum(1 for item in outcomes if item.get("status") == "ready"),
@@ -775,7 +813,7 @@ def _apply_editorial_batch(
         "integrity_blocked": sum(item.get("status") == "integrity_blocked" for item in outcomes),
         "quarantined": sum(1 for item in outcomes if item.get("status") == "quarantined"),
         "stopped": stopped,
-        "remaining_post_ids": remaining,
+        "remaining_post_ids": list(dict.fromkeys([*disposition_deferred, *remaining])),
         "posts": outcomes,
         "session": session_budget.status(root, config),
     }

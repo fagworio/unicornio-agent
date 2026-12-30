@@ -1586,6 +1586,111 @@ def _supervise_apply_batch(args: argparse.Namespace) -> int:
     return result if result >= 0 else 128 - result
 
 
+def _set_generated_next_step(result: dict) -> None:
+    """Give the caller an unambiguous command for every media projection."""
+    media = result.get("media_input") or {}
+    status = media.get("status")
+    if status == "required" and media.get("path"):
+        result["next_step"] = {"command": "media-resolve-batch", "input_file": media["path"]}
+    elif status in {"blocked", "not_required"} and result.get("output"):
+        result["next_step"] = {"command": "apply-batch", "input_file": result["output"]}
+
+
+def _finalize_blocked_generation(args, client, config, result: dict) -> None:
+    """Automatically record an entirely blocked media projection, with no WP writes.
+
+    The normal apply preflight and retry dispositions own all local state
+    changes. A changed refusal, a healthy sibling or an UNCERTAIN transition
+    requiring a writer remains deferred. No historical envelope is replayed.
+    """
+    from . import session_budget
+
+    media = result.get("media_input") or {}
+    if media.get("status") != "blocked":
+        return
+    directory = batch_directory(args.root, str(result["batch_id"]))
+    output = Path(result["output"])
+    if (output.resolve() != (directory / "editorial.output.json").resolve()
+            or args.input_file.resolve() != (directory / "editorial.input.json").resolve()):
+        result["blocked_disposition"] = {"status": "explicit_apply_required", "reason": "noncanonical_batch"}
+        return
+    if (directory / "apply.manifest.json").exists() or any(directory.glob("apply-*.json")):
+        result["next_step"] = None
+        result["blocked_disposition"] = {"status": "reconcile", "reason": "prior_apply_evidence"}
+        return
+    expected = {}
+    for row in [*media.get("blocked_posts", []), *media.get("partial_blocked", [])]:
+        if type(row.get("post_id")) is not int or not isinstance(row.get("error_code"), str):
+            raise BatchError("invalid blocked media projection")
+        if row["post_id"] in expected:
+            raise BatchError("duplicate blocked media projection")
+        expected[row["post_id"]] = row["error_code"]
+    if not expected:
+        return
+    # The generated envelope is bound to the same input, not an arbitrary
+    # file supplied by the caller. Recheck the existing integrity sidecar.
+    raw_output = output.read_bytes()
+    integrity = json.loads(output.with_name(output.name + ".integrity.json").read_text(encoding="utf-8"))
+    raw_input = args.input_file.read_bytes()
+    source = json.loads(raw_input)
+    output_payload = json.loads(raw_output)
+    batch = load_editorial_batch(output)
+    ids = {item["post_id"] for item in batch["items"]}
+    if (
+        len(ids) > 2 or not set(expected) <= ids
+        or batch["batch_id"] != result["batch_id"] or source.get("batch_id") != batch["batch_id"]
+        or ids != {item["post_id"] for item in source["posts"]}
+        or integrity.get("schema_version") != 1 or integrity.get("batch_id") != batch["batch_id"]
+        or output_payload.get("source_input_sha256") != hashlib.sha256(raw_input).hexdigest()
+        or integrity.get("source_input_sha256") != hashlib.sha256(raw_input).hexdigest()
+        or integrity.get("output_sha256") != hashlib.sha256(raw_output).hexdigest()
+        or output.read_bytes() != raw_output
+    ):
+        raise BatchError("blocked generation integrity mismatch")
+    before = session_budget.status(args.root, config)
+    if session_budget.stop_reason(args.root, config):
+        result["blocked_disposition"] = {"status": "deferred", "reason": "session_budget"}
+        return
+    invocation = start_v1_cycle_stage(args.root, "apply-batch", input_path=output)
+    if invocation is None:
+        result["blocked_disposition"] = {"status": "explicit_apply_required", "reason": "receipt_unavailable"}
+        return
+    try:
+        batch = resolve_batch_editorial_defaults(client, batch, root=args.root, config=config)
+        report = _apply_editorial_batch(
+            client, config, args.root, batch, compact=True, cycle_invocation=invocation,
+            apply_deadline=time.monotonic() + 180, disposition_only=expected,
+        )
+        # The normal batch writer has fail-soft audit output for historical
+        # callers. An automatic local disposition must not report success
+        # without its durable receipt (or overwrite prior uncertain effects).
+        if report.get("stopped") != "apply_batch_requires_reconciliation":
+            persisted = json.loads((directory / "apply.manifest.json").read_text(encoding="utf-8"))
+            if persisted != report:
+                raise WorkflowError("blocked disposition manifest readback mismatch")
+    except Exception:
+        record_v1_cycle_stage(
+            args.root, "apply-batch", invocation, error_kind="global", input_path=output,
+            budget_before=before,
+        )
+        raise
+    # Count the additional compact report with the existing ledger machinery.
+    _record_cmd_output(argparse.Namespace(command="apply-batch", root=args.root), report)
+    record_v1_cycle_stage(
+        args.root, "apply-batch", invocation, report, input_path=output,
+        budget_before=before, budget_after=session_budget.status(args.root, config),
+    )
+    result["next_step"] = None
+    result["blocked_disposition"] = {
+        "status": (
+            "reconcile" if report.get("unresolved_post_ids") else
+            "deferred" if report.get("remaining_post_ids") or report.get("stopped")
+            or report.get("errors") or report.get("preflight_errors") else "recorded"
+        ),
+        "report": report,
+    }
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     if args.command is None:
@@ -2418,8 +2523,12 @@ def main(argv: Sequence[str] | None = None) -> int:
                     _write_audit(audit, result)
                     result = _compact_apply(result)
                 result.setdefault("session", session_budget.status(args.root, config))
+        if args.command == "editorial-generate-batch":
+            _set_generated_next_step(result)
         _record_cmd_output(args, result)
         cycle_result(result)
+        if args.command == "editorial-generate-batch" and args.finalize_blocked:
+            _finalize_blocked_generation(args, client, config, result)
         print(json.dumps(result, ensure_ascii=False, indent=2, default=_json_default))
         if args.command == "editorial-generate-batch" and batch_id:
             complete_editorial_backoff(args.root, batch_id)

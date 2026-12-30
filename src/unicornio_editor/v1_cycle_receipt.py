@@ -57,7 +57,8 @@ _POST_REASON_GROUPS = {
     },
     "readback_integrity": {"ready_readback_mismatch"},
     "dependency": {"editorial_provider_retry", "post_unavailable"},
-    "time_budget": {"apply_time_deferred"},
+    "time_budget": {"apply_time_deferred", "prepare_session_capacity_deferred"},
+    "continuation": {"blocked_disposition_requires_fresh_prepare", "blocked_disposition_requires_explicit_apply"},
 }
 _POST_REASONS = {
     code: group for group, codes in _POST_REASON_GROUPS.items() for code in codes

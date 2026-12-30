@@ -650,6 +650,10 @@ def build_parser() -> argparse.ArgumentParser:
     editorial_generate_parser.add_argument("input_file", type=Path)
     editorial_generate_parser.add_argument("--root", type=Path, default=Path("."))
     editorial_generate_parser.add_argument("--output", type=Path, default=None)
+    editorial_generate_parser.add_argument(
+        "--finalize-blocked", action="store_true",
+        help="registra recusas locais de um lote sem mídia elegível, sem escrever no WordPress",
+    )
 
     media_resolve_batch_parser = subparsers.add_parser(
         "media-resolve-batch",
