@@ -216,6 +216,7 @@ def _apply_editorial_batch(
     epoch = _cli_mod().load_epoch_protection(root)
     outcomes: list[dict[str, Any]] = []
     stopped = ""
+    stop_budget = None
     remaining: list[int] = []
     disposition_deferred: list[int] = []
     previous_batch = os.environ.get("UNICORNIO_BATCH_ID")
@@ -229,8 +230,10 @@ def _apply_editorial_batch(
                 budget = _cli_mod().ApplyBudget(apply_deadline, config.http_timeout, index + 1 < len(batch["items"]))
                 try:
                     budget.require("start_post", requests=2)
-                except _cli_mod().ApplyDeferred:
+                except _cli_mod().ApplyDeferred as exc:
                     stopped = "deadline_reached"
+                    if exc.observation is not None:
+                        stop_budget = {"phase": exc.phase, **exc.observation}
                     remaining = [int(row["post_id"]) for row in batch["items"][index:]]
                     break
             else:
@@ -723,6 +726,7 @@ def _apply_editorial_batch(
                     "post_id": post_id, "status": "deferred",
                     "error_code": "apply_time_deferred", "phase": exc.phase,
                     "retryable": True, "wordpress_changed": None if work_started else False,
+                    **({"budget": exc.observation} if exc.observation is not None else {}),
                 }
                 if attempt_path is not None:
                     _cli_mod()._write_audit(attempt_path, {
@@ -813,10 +817,22 @@ def _apply_editorial_batch(
         "integrity_blocked": sum(item.get("status") == "integrity_blocked" for item in outcomes),
         "quarantined": sum(1 for item in outcomes if item.get("status") == "quarantined"),
         "stopped": stopped,
+        **({"stop_budget": stop_budget} if stop_budget is not None else {}),
         "remaining_post_ids": list(dict.fromkeys([*disposition_deferred, *remaining])),
         "posts": outcomes,
         "session": session_budget.status(root, config),
     }
+    if not stopped and not summary["errors"] and disposition_only is None:
+        local_deferrals = [row for row in outcomes if row.get("error_code") == "apply_time_deferred"]
+        if local_deferrals:
+            summary["continuation"] = {
+                "action": "continue_distinct_if_admitted",
+                "local_deferred_post_ids": [row["post_id"] for row in local_deferrals],
+                "reconcile_before_retry_post_ids": [
+                    row["post_id"] for row in local_deferrals if row.get("wordpress_changed") is None
+                ],
+                "cycle_stop": False,
+            }
     _cli_mod()._write_audit(
         root / "work" / "batches" / batch_id / "apply.manifest.json", summary
     )

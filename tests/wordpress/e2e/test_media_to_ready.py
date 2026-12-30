@@ -3316,14 +3316,23 @@ def test_v1_published_coverage_defers_only_same_event(wordpress_e2e_case, monkey
 
 
 def test_v1_apply_time_deferral_keeps_uploaded_asset_and_advances_sibling(wordpress_e2e_case, monkeypatch):
+    _v1_apply_budget_handoff(wordpress_e2e_case, monkeypatch)
+
+
+def test_v1_media_budget_cutoff_keeps_partial_and_advances_sibling(wordpress_e2e_case, monkeypatch):
+    _v1_apply_budget_handoff(wordpress_e2e_case, monkeypatch, soft_cutoff=True)
+
+
+def _v1_apply_budget_handoff(wordpress_e2e_case, monkeypatch, *, soft_cutoff=False):
     import time
 
     from unicornio_editor.apply_budget import ApplyBudget, ApplyDeferred
     from unicornio_editor.manifest import manifest_matches, parse_manifest
 
     case = wordpress_e2e_case
-    first_id = case.post_id("v1_time_deferred_first")
-    sibling_id = case.post_id("v1_time_deferred_sibling")
+    prefix = "v1_media_budget_cutoff" if soft_cutoff else "v1_time_deferred"
+    first_id = case.post_id(prefix + "_first")
+    sibling_id = case.post_id(prefix + "_sibling")
     with ControlledSource() as source:
         source_url = f"{source.base_url}/article"
         editorial = _automatic_pipeline_editorial()
@@ -3336,7 +3345,7 @@ def test_v1_apply_time_deferral_keeps_uploaded_asset_and_advances_sibling(wordpr
             })
         before = case.client.get_post(first_id)
         config = _automatic_pipeline_config(case, source, first_id)
-        batch_id = "v1-cooperative-apply-real-rest"
+        batch_id = prefix + "-real-rest"
         monkeypatch.setenv("HERMES_SESSION_ID", batch_id)
         prepared = prepare_batch(case.client, config, case.root, [first_id, sibling_id], batch_id=batch_id)
         assert prepared["prepared"] == 2, prepared
@@ -3388,11 +3397,49 @@ def test_v1_apply_time_deferral_keeps_uploaded_asset_and_advances_sibling(wordpr
                     raise ApplyDeferred(phase)
             return require(self, phase, requests=requests)
 
-        monkeypatch.setattr(ApplyBudget, "require", defer_second_upload)
+        if soft_cutoff:
+            original_deadline = ApplyBudget.media_deadline
+
+            def consume_media_window(self):
+                # After the first actual attachment upload, model a fully
+                # consumed acquisition window without consuming writer reserve.
+                return time.monotonic() if self.has_sibling and uploads else original_deadline(self)
+
+            monkeypatch.setattr(ApplyBudget, "media_deadline", consume_media_window)
+        else:
+            monkeypatch.setattr(ApplyBudget, "require", defer_second_upload)
         first = _apply_editorial_batch(
-            case.client, config, case.root, load_batch(), apply_deadline=time.monotonic() + 180,
+            case.client, config, case.root, load_batch(), compact=False,
+            apply_deadline=time.monotonic() + (300 if soft_cutoff else 180),
         )
+        if soft_cutoff:
+            partial, sibling = first["posts"]
+            assert (partial["status"], sibling["status"]) == ("partial", "ready"), first
+            assert any(row.get("reason_code") == "media_apply_budget_exhausted"
+                       for row in partial["media_plan_results"])
+            retained_id = uploads[0]
+            assert len(uploads) == 4  # One retained asset, three for sibling.
+            manifest = partial["partial"]
+            retained_ids = {row["media_id"] for row in manifest["accepted_media"]}
+            if manifest["featured"].get("media_id"):
+                retained_ids.add(manifest["featured"]["media_id"])
+            assert retained_id in retained_ids
+            assert case.client.get_media(retained_id)["id"] == retained_id
+            after = case.client.get_post(first_id)
+            assert after["status"] == "pending" and after["meta"]["_hermes_state"] == "partial"
+            assert not after["meta"].get("_hermes_ready_hash")
+            assert case.client.get_post(sibling_id)["meta"]["_hermes_state"] == "ready"
+            assert json.loads((case.root / "work/locks" / f"{first_id}.lock").read_text())["released"] is True
+            case.observations.append({
+                "scenario": "v1_media_budget_cutoff", "post_id": first_id,
+                "retained_media_id": retained_id, "sibling_ready_post_id": sibling_id,
+                "no_fake_ready": True, "actual_uploads": len(uploads),
+            })
+            return
         assert [row["status"] for row in first["posts"]] == ["deferred", "ready"], first
+        assert first["continuation"] == {"action": "continue_distinct_if_admitted",
+                                          "local_deferred_post_ids": [first_id],
+                                          "reconcile_before_retry_post_ids": [first_id], "cycle_stop": False}
         after = case.client.get_post(first_id)
         assert _snapshot(after) == _snapshot(before) and after["meta"] == before["meta"]
         checkpoint = case.root / "backups" / str(first_id) / "editorial.partial.json"

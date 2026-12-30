@@ -78,6 +78,10 @@ com WordPress REST real. O primeiro post mantém o anexo já confirmado e o
 lock é liberado pela própria tentativa. O segundo chega a READY. O retry
 usa o anexo retido, confirma seu manifesto e não reaplica o irmão já pronto.
 A injeção é determinística; não é uma medição do desempenho em produção.
+O cenário `v1_media_budget_cutoff` esgota apenas o prazo de aquisição após
+um upload real e confirma o PARTIAL persistido com o anexo retido, sem READY
+indevido. O irmão alcança READY no mesmo lote. A verificação de retry e
+idempotência após pausa de escrita permanece no cenário anterior.
 
 ### Pré-validação textual e mídia já completa no V1
 

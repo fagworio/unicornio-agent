@@ -540,13 +540,20 @@ supervisor; isso não muda a reconciliação de erros que retornaram normalmente
 
 ### Orçamento cooperativo do apply V1
 
-O cron continua com 180 s por comando `apply-batch`, não por post. A
-invocação supervisionada repassa seu prazo monotônico para o escritor. Quando
-a margem não comporta a próxima fase, o post volta como `apply_time_deferred`
+O cron pode usar até 300 s por comando `apply-batch`, não por post, com
+315 s externos, somente após revalidar a margem real do Publisher e admissão;
+180 s (195 externos) continua disponível. A invocação supervisionada repassa
+seu prazo monotônico para o escritor. Quando a margem não comporta a próxima fase, o post volta como `apply_time_deferred`
 com a fase no recibo por tentativa; não é rejeição editorial, não zera as
 tentativas e não gera READY. Outros itens ainda podem avançar se houver tempo.
-A mídia já confirmada permanece no journal existente e volta a ser verificada
-na retomada. O conteúdo e o hash READY continuam sujeitos ao readback WordPress.
+A aquisição reserva quatro chamadas HTTP e dez segundos para a finalização
+(supervisão/readback), mais uma chamada para o irmão. No limite de aquisição,
+candidatas ainda não iniciadas ficam `media_apply_budget_exhausted` deferred,
+sem serem rejeitadas ou consumir tentativas por falta de progresso. O apply
+segue para composição/checklist se a margem ainda permitir. O recibo registra
+as margens efetivas quando o guard cooperativo adia uma fase; nenhum guard de
+escrita é removido. A mídia já confirmada permanece no journal existente e
+volta a ser verificada na retomada. O conteúdo e o hash READY continuam sujeitos ao readback WordPress.
 
 O corte duro continua registrando `deadline_interrupted` e exige verificação
 do efeito. Este mecanismo não libera locks deixados por cortes anteriores,

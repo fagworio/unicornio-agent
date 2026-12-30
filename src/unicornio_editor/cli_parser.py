@@ -414,7 +414,7 @@ def build_parser() -> argparse.ArgumentParser:
     apply_batch_parser.add_argument("batch_file", type=Path)
     apply_batch_parser.add_argument("--root", type=Path, default=Path("."))
     apply_batch_parser.add_argument(
-        "--deadline-seconds", type=int, choices=range(1, 180 + 1), metavar="1..180",
+        "--deadline-seconds", type=int, choices=range(1, 300 + 1), metavar="1..300",
         help="supervisiona o prazo do apply; exit 124 exige conferir os efeitos antes de repetir",
     )
     apply_batch_parser.add_argument(

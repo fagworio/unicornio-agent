@@ -1503,3 +1503,53 @@ def test_post_validation_recovery_does_not_start_without_viable_vision(
         "provider": "vision_provider_error", "inconclusive": "vision_inconclusive",
         "deadline": "candidate_asset_unavailable", "quota": "vision_budget_exhausted",
     }[outage]
+
+
+def test_supervised_media_cutoff_keeps_accepted_candidate_and_defers_unattempted(
+    tmp_path, monkeypatch, media_case,
+):
+    from dataclasses import replace
+
+    from unicornio_editor import workflow as wf
+    from unicornio_editor.apply_budget import ApplyBudget, current_apply_budget
+
+    config, calls = media_case
+    config = replace(config, http_timeout=30)
+    clock = [1000.0]
+    monkeypatch.setattr(wf.time, "monotonic", lambda: clock[0])
+    budget = ApplyBudget(1300, http_timeout=30)
+    cutoff = budget.media_deadline()
+    assert cutoff == 1170
+    editorial = _generic_editorial()
+    editorial["media_plan"].append({
+        **editorial["media_plan"][0], "paragraph_index": 1,
+        "direct_image_url": "https://cdn.example/second.jpg", "candidate_id": "second",
+    })
+    upload = wf.upload_image
+    uploads = []
+
+    def accept_and_reach_media_cutoff(*args, **kwargs):
+        result = upload(*args, **kwargs)
+        uploads.append(result["id"])
+        clock[0] = cutoff
+        return result
+
+    monkeypatch.setattr(wf, "upload_image", accept_and_reach_media_cutoff)
+    token = current_apply_budget.set(budget)
+    try:
+        rows, _, _ = wf._execute_media_plan(
+            editorial, config, object(), tmp_path, post_id=42, v1_visual_fallback=True,
+            v1_vision_deadline=cutoff,
+        )
+        budget.require("featured_and_composition", requests=2)
+        budget.require("ready_commit", requests=4)
+    finally:
+        current_apply_budget.reset(token)
+    assert len(calls) == 1 and uploads == [90]
+    first, deferred = rows
+    assert first["status"] == "accepted" and first["media_id"] == 90
+    assert deferred["status"] == "deferred" and deferred["reason_code"] == "media_apply_budget_exhausted"
+    assert deferred["vision_attempted"] is False and deferred.get("media_id") is None
+    assert deferred["budget"] == {"kind": "media_window", "remaining_ms": 0,
+                                  "required_ms": 0, "http_timeout_ms": 30000}
+    assert wf._next_partial_no_progress(2, progress=False, media_results=[deferred]) == 2

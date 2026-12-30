@@ -1638,7 +1638,7 @@ def _apply_editorial_unlocked(
     if batch_budget is not None:
         media_deadline = batch_budget.media_deadline()
         if time.monotonic() >= media_deadline:
-            raise ApplyDeferred("media_preflight")
+            raise ApplyDeferred("media_preflight", observation=batch_budget.media_observation())
         v1_vision_deadline = (
             min(v1_vision_deadline, media_deadline) if v1_vision_deadline is not None else media_deadline
         )
@@ -2031,7 +2031,7 @@ def _apply_editorial_unlocked(
                 )
                 operational_vision = original_cover_pending or retained_featured_needs_recheck or any(
                     item.get("status") == "deferred" and item.get("reason_code") in {
-                        "vision_provider_error", "vision_budget_exhausted",
+                        "vision_provider_error", "vision_budget_exhausted", "media_apply_budget_exhausted",
                     }
                     for item in media_results
                 )
@@ -3342,7 +3342,7 @@ def _is_deferred_media_verification(result: dict[str, Any]) -> bool:
         isinstance(result, dict) and result.get("status") == "deferred"
         and result.get("reason_code") in {
             "visual_identity_pending", "vision_provider_error", "vision_budget_exhausted",
-            "vision_high_detail_pending",
+            "vision_high_detail_pending", "media_apply_budget_exhausted",
         }
     )
 
@@ -4366,12 +4366,19 @@ def _execute_media_plan(
                 # must not make the first legitimate acquisition fail closed.
                 if not row.get("media_id") or not str(row.get("media_url") or "").strip():
                     continue
+                baseline_budget = current_apply_budget.get()
+                baseline_timeout = {}
+                if baseline_budget is not None:
+                    remaining = baseline_budget.media_deadline() - time.monotonic()
+                    if remaining <= 0:
+                        break
+                    baseline_timeout = {"timeout": min(config.http_timeout, remaining), "max_attempts": 1}
                 try:
                     if not row.get("sha256") or not row.get("phash"):
                         url = str(row.get("media_url") or "")
                         if not url:
                             raise ValueError("missing media URL")
-                        baseline_file = download_image(url, tmp / f"baseline_{row.get('media_id') or len(visual_baseline)}.img", url_policy=config.remote_url_policy)
+                        baseline_file = download_image(url, tmp / f"baseline_{row.get('media_id') or len(visual_baseline)}.img", url_policy=config.remote_url_policy, **baseline_timeout)
                         from .media.visual_identity import fingerprint_path
                         identity = fingerprint_path(baseline_file)
                         row.update(identity.to_dict())
@@ -4379,7 +4386,7 @@ def _execute_media_plan(
                     elif row.get("local_path") and Path(str(row["local_path"])).is_file():
                         pass
                     else:
-                        baseline_file = download_image(str(row.get("media_url") or ""), tmp / f"baseline_{row.get('media_id') or len(visual_baseline)}.img", url_policy=config.remote_url_policy)
+                        baseline_file = download_image(str(row.get("media_url") or ""), tmp / f"baseline_{row.get('media_id') or len(visual_baseline)}.img", url_policy=config.remote_url_policy, **baseline_timeout)
                         row["local_path"] = str(baseline_file)
                     visual_baseline.append(row)
                     if row.get("phash"):
@@ -4393,8 +4400,18 @@ def _execute_media_plan(
             ) -> tuple[int, dict[str, Any]]:
                 position, item = pair
                 budget = current_apply_budget.get()
+                def budget_pending(phase: str, observation: dict) -> tuple[int, dict[str, Any]]:
+                    # This candidate has not begun a write. Preserve any earlier
+                    # accepted rows, return a recoverable deficit and allow the
+                    # existing composition/checklist to run within its reserve.
+                    return position, {
+                        "paragraph_index": item.get("paragraph_index"),
+                        "status": "deferred", "reason_code": "media_apply_budget_exhausted",
+                        "failure_stage": phase, "recoverable": True, "budget": observation,
+                    }
+
                 if budget is not None and time.monotonic() >= budget.media_deadline():
-                    raise ApplyDeferred("media_candidate")
+                    return budget_pending("media_candidate", budget.media_observation())
                 from .media.text import credit_text_with_source_site
 
                 # The article page, if verified, is the source of this candidate.
@@ -4441,7 +4458,9 @@ def _execute_media_plan(
                     download_deadline = (min(download_deadline, fallback_vision_deadline)
                                          if download_deadline is not None else fallback_vision_deadline)
                 if budget is not None and download_deadline is not None and time.monotonic() >= download_deadline:
-                    raise ApplyDeferred("media_download")
+                    return budget_pending("media_download", budget.observation(
+                        download_deadline - time.monotonic(), 0, "media_window",
+                    ))
                 try:
                     source = download_image(
                         str(download_url),

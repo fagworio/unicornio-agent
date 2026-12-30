@@ -409,7 +409,9 @@ def test_receipt_records_observed_budget_retry_and_timings_without_payload(cycle
                         "posts_touched": [1], "session_id": "private-id"},
             "posts": [
                 {"post_id": 1, "status": "deferred", "error_code": "apply_time_deferred",
-                 "phase": "ready_commit", "retryable": True, "next_retry_at": "private-unsafe"},
+                 "phase": "ready_commit", "retryable": True, "next_retry_at": "private-unsafe",
+                 "budget": {"kind": "writer_phase", "remaining_ms": 64000, "required_ms": 65000,
+                            "http_timeout_ms": 30000, "secret": "private-budget"}},
                 {"post_id": 2, "status": "needs_rework",
                  "images": {"required": 4, "valid": 4, "url": "https://private.test"},
                  "failed": [{"name": "qualidade_texto", "detail": "private-copy"}, {"name": "private-code"}]},
@@ -431,6 +433,8 @@ def test_receipt_records_observed_budget_retry_and_timings_without_payload(cycle
         "invocation_id": token, "status": "deferred", "reason_category": "time_budget",
         "reason_code": "apply_time_deferred", "deferred": True, "retry": {"retryable": True},
         "deferred_phase": "ready_commit", "apply_duration_ms": 710,
+        "deferred_budget": {"kind": "writer_phase", "remaining_ms": 64000,
+                            "required_ms": 65000, "http_timeout_ms": 30000},
     }
     assert two["stages"]["apply"]["images"] == {"required": 4, "valid": 4}
     assert two["stages"]["apply"]["failed_checks"] == ["qualidade_texto"]
@@ -530,7 +534,7 @@ def test_budget_caps_media_calls_and_preserves_a_sibling_margin():
     import time
     from unicornio_editor.apply_budget import ApplyBudget, ApplyDeferred
 
-    deadline = time.monotonic() + 60
+    deadline = time.monotonic() + 85
     budget = ApplyBudget(deadline, http_timeout=10, has_sibling=True)
     assert 0 < budget.media_timeout(90, "featured_vision", calls=2) <= 12.5
     assert budget.media_timeout(1, "featured_vision") == 1
@@ -713,3 +717,36 @@ def test_terminal_missing_budget_fields_do_not_prove_stop(cycle):
     result = receipt.finish_v1_cycle(root, "budget_exhausted")
     assert result["observed_reason"] == "interrupted_undiagnosed"
     assert result["evidence_status"] == "insufficient"
+
+
+@pytest.mark.parametrize("has_sibling,cutoff", [(False, 1170), (True, 1140)])
+def test_v1_budget_handoff_leaves_strict_writer_margin(monkeypatch, has_sibling, cutoff):
+    from unicornio_editor import apply_budget as module
+
+    clock = [1000.0]
+    monkeypatch.setattr(module.time, "monotonic", lambda: clock[0])
+    budget = module.ApplyBudget(1300, http_timeout=30, has_sibling=has_sibling)
+    assert budget.media_deadline() == cutoff
+    clock[0] = cutoff
+    budget.require("featured_and_composition", requests=2)
+    budget.require("ready_commit", requests=4)
+    with pytest.raises(module.ApplyDeferred) as stopped:
+        budget.media_timeout(120, "featured_vision")
+    assert stopped.value.observation == {"kind": "media_window", "remaining_ms": 0,
+                                         "required_ms": 0, "http_timeout_ms": 30000}
+    # Writer protection still rejects insufficient reserve, including the
+    # exact boundary that formerly collided with the media cutoff.
+    clock[0] = 1235
+    with pytest.raises(module.ApplyDeferred, match="featured_and_composition") as writer:
+        budget.require("featured_and_composition", requests=2)
+    assert writer.value.observation == {"kind": "writer_phase", "remaining_ms": 65000,
+                                        "required_ms": 65000, "http_timeout_ms": 30000}
+
+
+def test_normal_apply_batch_deadline_is_not_evidence_of_global_cycle_timeout(cycle):
+    root, event, read = cycle
+    event("apply-batch", {"stopped": "deadline_reached", "remaining_post_ids": [1]}, post_ids=[1])
+    assert read()["stages"][-1]["command_stop_kind"] == "batch_time"
+    saved = receipt.finish_v1_cycle(root, "deadline_reached")
+    assert saved["observed_reason"] == "interrupted_undiagnosed"
+    assert saved["evidence_status"] == "insufficient"

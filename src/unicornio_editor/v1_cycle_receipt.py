@@ -236,6 +236,12 @@ def _outcomes(value, timings: dict[int, int] | None = None) -> list[dict]:
         phase = row.get("phase")
         if code == "apply_time_deferred" and isinstance(phase, str) and phase in _APPLY_PHASES:
             item["deferred_phase"] = phase
+            budget = row.get("budget")
+            if isinstance(budget, dict) and budget.get("kind") in {"writer_phase", "media_window"}:
+                observation = {key: budget[key] for key in ("remaining_ms", "required_ms", "http_timeout_ms")
+                               if type(budget.get(key)) is int and -3600000 <= budget[key] <= 3600000}
+                if len(observation) == 3:
+                    item["deferred_budget"] = {"kind": budget["kind"], **observation}
         duration = (timings or {}).get(pk)
         if type(duration) is int and 0 <= duration <= 2**53:
             item["apply_duration_ms"] = duration
@@ -538,7 +544,12 @@ def record_v1_cycle_stage(
     if result.get("error_code") == "budget_exhausted":
         signal = "budget"
     elif not signal and isinstance(stopped, str) and stopped:
-        if any(marker in stopped.casefold() for marker in ("budget", "teto de posts", "orçamento")):
+        # A normal cooperative start_post stop exhausts only this apply's
+        # supervised window, not the whole Editorial session. The separately
+        # observed supervisor interruption remains an actual timeout.
+        if command == "apply-batch" and stopped == "deadline_reached":
+            signal = "batch_time"
+        elif any(marker in stopped.casefold() for marker in ("budget", "teto de posts", "orçamento")):
             signal = "budget"
         else:
             signal = {
@@ -573,6 +584,8 @@ def record_v1_cycle_stage(
         )
         remainder = result.get("remaining_post_ids")
         patch["remaining_post_ids"] = _ids(remainder) if isinstance(remainder, list) else []
+        if command == "apply-batch" and result.get("disposition_only") is True:
+            patch["disposition_only"] = True
         unresolved = result.get("unresolved_post_ids")
         if isinstance(unresolved, list) and result.get("stopped") == "apply_batch_requires_reconciliation":
             patch["unresolved_post_ids"] = _ids(unresolved)

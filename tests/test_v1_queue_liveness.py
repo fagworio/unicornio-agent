@@ -846,6 +846,9 @@ def test_cooperative_apply_deferral_releases_lock_and_advances_sibling(tmp_path,
     result = _apply_editorial_batch(client, configure, tmp_path, batch, apply_deadline=time.monotonic() + 180)
     assert [(row["post_id"], row["status"]) for row in result["posts"]] == [(1, "deferred"), (2, "ready")]
     assert result["posts"][0]["phase"] == "ready_commit"
+    assert result["continuation"] == {"action": "continue_distinct_if_admitted",
+                                      "local_deferred_post_ids": [1],
+                                      "reconcile_before_retry_post_ids": [1], "cycle_stop": False}
     assert client.posts[1] == before
     assert [post_id for post_id, _ in client.updated] == [2]
     assert json.loads((tmp_path / "work/locks/1.lock").read_text())["released"] is True
@@ -868,6 +871,8 @@ def test_cooperative_apply_does_not_start_post_without_time(tmp_path, configure)
         "items": [{"post_id": 1}, {"post_id": 2}],
     }, apply_deadline=time.monotonic() + 2)
     assert output["stopped"] == "deadline_reached"
+    assert output["stop_budget"]["phase"] == "start_post"
+    assert output["stop_budget"]["remaining_ms"] < output["stop_budget"]["required_ms"]
     assert output["remaining_post_ids"] == [1, 2]
     assert not output["posts"]
     assert not (tmp_path / "work/locks").exists()

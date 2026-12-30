@@ -31,6 +31,7 @@ MU_PLUGINS = (
 )
 SCENARIOS = (
     "test_v1_apply_time_deferral_keeps_uploaded_asset_and_advances_sibling",
+    "test_v1_media_budget_cutoff_keeps_partial_and_advances_sibling",
     "test_v1_published_coverage_defers_only_same_event",
     "test_pending_transitions_to_awaiting_human_with_rest_readback",
     "test_existing_awaiting_human_without_changes_avoids_post",

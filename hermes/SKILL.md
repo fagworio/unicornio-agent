@@ -77,8 +77,9 @@ unicornio-editor editorial-generate-batch "$EDITORIAL_INPUT" --root . --finalize
 # Somente se a resposta indicar media_input.status=required:
 unicornio-editor media-resolve-batch \
   work/batches/BATCH_ID/media.input.json --compact --root .
+# Use 300 somente após verificar espaço seguro para 315 s e a margem do Publisher.
 unicornio-editor apply-batch work/batches/BATCH_ID/editorial.output.json \
-  --compact --root . --deadline-seconds 180
+  --compact --root . --deadline-seconds 300
 ```
 
 `editorial-generate-batch` calcula o déficit de mídia usando o HTML editorial
@@ -200,13 +201,21 @@ sessão aberta; saída zero de um comando não prova conclusão da sessão. O
 recibo não substitui o manifesto READY nem autoriza alterações no WordPress.
 
 <!-- v1-apply-deadline:start -->
-Ao usar o prazo de apply de 180 s, execute `apply-batch --deadline-seconds 180`
-com prazo externo da ferramenta superior (por exemplo, 195 s, apenas para o
-supervisor gravar o recibo). Isso não aumenta o prazo do processo escritor.
+No cron natural, use `apply-batch --deadline-seconds 300` com prazo externo de
+315 s **somente** após verificar que esse tempo cabe antes da margem real do
+Publisher e que os demais guardas de admissão estão satisfeitos. Isso preserva
+espaço para Vision e finalização com HTTP de 30 s. Se só couber 195 s, use
+`--deadline-seconds 180` com prazo externo 195 s; se nenhum couber, registre o
+sinal de prazo e a margem observada sem iniciar o escritor. Nunca altere a
+margem manual, a cota de imagens ou a validação para encaixar um apply.
 `apply_time_deferred` é uma pausa limpa por ID, não rejeição nem falha global.
-Não repita esse ID na mesma sessão. Preserve os anexos já confirmados e siga
-com os outros IDs elegíveis enquanto houver margem. Um retorno normal com
-`stopped=deadline_reached` deixa os IDs restantes para outro ciclo.
+Com exit 0, `stopped` vazio e `continuation.cycle_stop=false`, não encerre a
+sessão por causa dessa pausa: revalide os guardas e siga para o próximo card
+já selecionado e ainda não tratado, sem repetir os IDs adiados. Efeitos null
+exigem reconciliação antes de repetir o ID; preserve os anexos confirmados.
+O `remaining_post_ids` vazio do apply é apenas o fim do microlote, não da fila.
+Um retorno normal com `stopped=deadline_reached` deixa os IDs restantes para
+outro microlote/ciclo; a margem global deve ser verificada separadamente.
 Se receber exit 124 ou o apply não retornar, não execute outro `cards` nem
 repita o lote nesta sessão. Encerre com `deadline_reached` e preserve efeitos
 parciais; reconcilie por invocação, lote, recibo individual e GET autenticado.
