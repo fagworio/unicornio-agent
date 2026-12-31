@@ -610,3 +610,29 @@ posts, de escritores ativos ou de margem. Estado desconhecido, symlink,
 arquivo não regular, conteúdo inesperado ou mutex ocupado falham fechado.
 O escritor de recibos continua exatamente com o mesmo mecanismo; todos
 os outros gates devem ser revalidados antes de cards e cada escrita.
+
+
+### Identidade do recibo manual e comparação UTC
+
+A execução natural de 31/12/2026 às 09h26 encerrou antes de cards após
+`self_only`, alegando um recibo sem terminal com horários futuros. O
+recibo tinha raiz de sessão manual reutilizada, início em 07/12 e
+atualização 31/12 08:44 UTC, anterior ao despacho 12:26 UTC. Isso não
+prova que os efeitos do recibo antigo estejam conciliados.
+
+Cada despacho manual Hermes moderno usa `UNICORNIO_V1_MANUAL_CYCLE_ID`
+(UUID hex de 32 caracteres gerado uma vez) nos comandos V1 e no fechamento.
+O escopo muda somente a identidade do recibo, não a sessão Hermes nem o
+ledger de orçamento. O cron usa a identidade anterior e não é afetado
+por um escopo manual herdado. Recibos fechados não são reabertos nem
+reclassificados por novo encerramento. A validação de escopo ocorre antes
+do processamento manual; os comandos sem sessão Hermes continuam
+compatíveis. Recibos legados não são apagados nem liberados por esta regra.
+
+O helper opcional `--inspect-receipt-time RECIBO.json` somente observa um
+recibo identificado após self_only; compara timestamps com offset
+normalizados em UTC ao relógio local do servidor. `not_future` não
+comprova ausência de escritor ou reconciliação de efeitos. Não modifica
+arquivo, agenda nem o Publisher. Estado futuro, inválido ou indeterminado
+mantém as proteções. Qualquer retomada depende dos guardas normais e
+reconciliação por ID.

@@ -413,3 +413,90 @@ def test_receipt_mutex_replaced_during_probe_fails_closed(tmp_path, monkeypatch)
         "status": "unknown", "reason": "receipt_mutex_inode_changed"}
     assert old.exists() and path.exists()
     assert old.stat().st_ino != path.stat().st_ino
+
+
+def test_receipt_time_probe_normalizes_offsets_and_never_closes_receipt(installed_job, tmp_path):
+    from datetime import datetime, timezone
+
+    # This is a synthetic read-only fixture, not an imported production receipt.
+    inspect_time = runpy.run_path(str(HELPER))["inspect_receipt_time"]
+    root = tmp_path / "sandbox"
+    work = root / "work"
+    work.mkdir(parents=True)
+    name = "editorial-cycle-" + "a" * 32 + ".json"
+    path = work / name
+    path.write_text(json.dumps({
+        "schema_version": 1, "status": "open",
+        "started_at": "2026-12-07T22:02:11.080Z",
+        "updated_at": "2026-12-31T08:44:10.726Z",
+        "stages": [{"started_at": "2026-12-31T05:44:09-03:00",
+                    "ended_at": "2026-12-31T05:44:10.725-03:00"}],
+    }))
+    before = path.read_bytes(), path.stat().st_mtime_ns
+    now = datetime(2026, 12, 31, 12, 26, tzinfo=timezone.utc)
+    result = inspect_time(root, name, now=lambda: now)
+    assert result["status"] == "receipt_time_observed"
+    assert result["time_relation"] == "not_future"
+    assert result["receipt_status"] == "open"
+    assert result["latest_timestamp_utc"] == "2026-12-31T08:44:10.726000+00:00"
+    assert not result.get("write_authorized")
+    assert (path.read_bytes(), path.stat().st_mtime_ns) == before
+    # Same timestamps but actual current time is earlier: preserve the block.
+    result = inspect_time(root, name, now=lambda: datetime(2026, 12, 31, 8, tzinfo=timezone.utc))
+    assert result["status"] == "blocked" and result["reason"] == "receipt_timestamp_future"
+
+
+def test_receipt_time_probe_unknown_for_invalid_timestamp_or_path(tmp_path):
+    inspect_time = runpy.run_path(str(HELPER))["inspect_receipt_time"]
+    work = tmp_path / "work"
+    work.mkdir()
+    name = "editorial-cycle-" + "b" * 32 + ".json"
+    path = work / name
+    path.write_text(json.dumps({"schema_version": 1, "status": "open",
+                                "started_at": "2026-12-31T08:44:10",
+                                "updated_at": "2026-12-31T08:44:11Z", "stages": []}))
+    assert inspect_time(tmp_path, name)["status"] == "unknown"
+    assert inspect_time(tmp_path, "../" + name)["status"] == "unknown"
+    path.unlink()
+    outside = tmp_path / "outside"
+    outside.write_text("{}")
+    path.symlink_to(outside)
+    assert inspect_time(tmp_path, name)["status"] == "unknown"
+    assert outside.read_text() == "{}"
+
+
+def test_receipt_time_cli_requires_self_only(ledger, tmp_path):
+    import shutil
+
+    home, _, executions = ledger
+    checkout = tmp_path / "checkout"
+    (checkout / "hermes").mkdir(parents=True)
+    helper = checkout / "hermes" / HELPER.name
+    shutil.copy2(HELPER, helper)
+    (home / "cron" / "jobs.json").write_text(json.dumps({"jobs": [{
+        "id": JOB, "name": "UnicornioHater editorial pending", "workdir": str(checkout),
+    }]}))
+    work = checkout / "work"
+    work.mkdir()
+    name = "editorial-cycle-" + "a" * 32 + ".json"
+    path = work / name
+    path.write_text(json.dumps({"schema_version": 1, "status": "open",
+                                "started_at": "2020-01-01T00:00:00Z",
+                                "updated_at": "2020-01-01T00:00:01Z", "stages": []}))
+    before = path.read_bytes()
+
+    def run(session):
+        process = subprocess.run(
+            [sys.executable, str(helper), "--inspect-receipt-time", name],
+            env={"HERMES_HOME": str(home), "HERMES_SESSION_ID": session},
+            capture_output=True, text=True, check=False,
+        )
+        return process.returncode, json.loads(process.stdout)
+
+    code, result = run(SESSION)
+    assert code == 0 and result["status"] == "receipt_time_observed"
+    assert result["receipt_status"] == "open"
+    assert run("") == (1, {"status": "unknown", "reason": "cron_session_unverified"})
+    sql(executions, "UPDATE executions SET status='completed' WHERE id=?", (OWN,))
+    assert run(SESSION)[0] == 1
+    assert path.read_bytes() == before

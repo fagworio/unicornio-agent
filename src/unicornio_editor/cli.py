@@ -76,7 +76,9 @@ from .pipeline_v2.model import MEDIA_CANDIDATE_REPLACEMENT_RESERVE
 from .session_budget import SessionBudgetError
 from .wordpress import WordPressClient, WordPressError
 from .v1_cycle_receipt import (
-    V1_CYCLE_FINISH_REASONS, finish_v1_cycle, interrupt_v1_apply, record_v1_cycle_stage, start_v1_cycle_stage,
+    V1_CYCLE_FINISH_REASONS, finish_v1_cycle, interrupt_v1_apply, manual_receipt_scope_missing,
+    manual_receipt_scope_required,
+    record_v1_cycle_stage, start_v1_cycle_stage,
 )
 
 
@@ -1551,7 +1553,11 @@ def _supervise_apply_batch(args: argparse.Namespace) -> int:
     """Own the deadline outside the writer so a killed writer cannot lose it."""
     from uuid import uuid4
 
-    invocation = start_v1_cycle_stage(args.root, "apply-batch", input_path=args.batch_file) or uuid4().hex
+    invocation = start_v1_cycle_stage(args.root, "apply-batch", input_path=args.batch_file)
+    if invocation is None and manual_receipt_scope_required("apply-batch"):
+        print(json.dumps({"status": "error", "error_code": "manual_receipt_unavailable"}))
+        return 2
+    invocation = invocation or uuid4().hex
     command = [sys.executable, "-m", "unicornio_editor.cli", "apply-batch",
                str(args.batch_file), "--root", str(args.root)]
     if args.media_manifest is not None:
@@ -1696,6 +1702,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.command is None:
         build_parser().print_help()
         return 0
+    if manual_receipt_scope_missing(args.command):
+        print(json.dumps({"status": "error", "error_code": "manual_receipt_cycle_id_required"}))
+        return 2
     if args.command == "editorial-cycle-finish":
         result = finish_v1_cycle(args.root, args.reason)
         print(json.dumps(result, ensure_ascii=False))
@@ -1721,6 +1730,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         cycle_attempt = start_v1_cycle_stage(
             cycle_root, args.command, input_post_ids=cycle_ids, input_path=cycle_input,
         )
+        if cycle_attempt is None and manual_receipt_scope_required(args.command):
+            print(json.dumps({"status": "error", "error_code": "manual_receipt_unavailable"}))
+            return 2
 
     cycle_budget_before = None
     cycle_budget_config = None

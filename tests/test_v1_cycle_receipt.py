@@ -750,3 +750,112 @@ def test_normal_apply_batch_deadline_is_not_evidence_of_global_cycle_timeout(cyc
     saved = receipt.finish_v1_cycle(root, "deadline_reached")
     assert saved["observed_reason"] == "interrupted_undiagnosed"
     assert saved["evidence_status"] == "insufficient"
+
+
+def test_closed_receipt_is_not_reopened_or_reclosed(cycle):
+    root, event, _ = cycle
+    event("cards", {"cards": [{"id": 7}]})
+    closed = receipt.finish_v1_cycle(root, "work_remaining")
+    path = Path(closed["receipt"])
+    before = path.read_bytes()
+    assert receipt.start_v1_cycle_stage(root, "prepare-batch", input_post_ids=[8]) is None
+    assert receipt.finish_v1_cycle(root, "complete") == {"status": "not_recorded"}
+    assert path.read_bytes() == before
+
+
+def test_manual_dispatches_in_same_hermes_root_have_separate_receipts(tmp_path, monkeypatch):
+    root_session = "local-" + "a" * 64
+    monkeypatch.setenv("HERMES_SESSION_ID", root_session)
+    monkeypatch.setenv("UNICORNIO_RUN_SOURCE", "manual")
+    monkeypatch.setattr(receipt, "_checked_out_revision", lambda _: None)
+    # The historical receipt has no explicit dispatch identity; preserve it,
+    # including its unresolved stages and dates.
+    old = receipt._path(tmp_path, root_session)
+    old.parent.mkdir()
+    old.write_text(json.dumps({"schema_version": 1, "run_id": root_session,
+                               "started_at": "2026-12-07T22:02:11.080Z",
+                               "updated_at": "2026-12-31T08:44:10.726Z",
+                               "status": "open", "stages": [{
+                                   "invocation_id": "f" * 32, "command": "apply-batch",
+                                   "stage": "apply", "state": "started",
+                                   "started_at": "2026-12-31T08:43:01Z",
+                                   "input_post_ids": [99],
+                               }], "unreconciled_commands": ["apply-batch"]}))
+    original = old.read_bytes()
+    for scope, post_id in (("1" * 32, 7), ("2" * 32, 8)):
+        monkeypatch.setenv("UNICORNIO_V1_MANUAL_CYCLE_ID", scope)
+        invocation = receipt.start_v1_cycle_stage(tmp_path, "cards")
+        assert invocation
+        receipt.record_v1_cycle_stage(tmp_path, "cards", invocation, {"cards": [{"id": post_id}]})
+        closed = receipt.finish_v1_cycle(tmp_path, "work_remaining")
+        assert closed["status"] == "closed"
+        assert closed["remaining_post_ids"] == [post_id]
+        assert Path(closed["receipt"]) != old
+    assert len(list(old.parent.glob("editorial-cycle-*.json"))) == 3
+    assert old.read_bytes() == original
+
+
+def test_current_manual_hermes_session_requires_valid_dispatch_id_before_cli(tmp_path, monkeypatch, capsys):
+    from unicornio_editor import cli
+
+    monkeypatch.setenv("HERMES_SESSION_ID", "local-" + "a" * 64)
+    monkeypatch.setenv("UNICORNIO_RUN_SOURCE", "manual")
+    monkeypatch.delenv("UNICORNIO_V1_MANUAL_CYCLE_ID", raising=False)
+    monkeypatch.setattr(cli, "load_config", lambda *a, **k: pytest.fail("must reject before config or WP"))
+    for scope in ("", "../not-a-cycle"):
+        monkeypatch.setenv("UNICORNIO_V1_MANUAL_CYCLE_ID", scope)
+        assert cli.main(["cards", "--compact", "--root", str(tmp_path)]) == 2
+        assert json.loads(capsys.readouterr().out)["error_code"] == "manual_receipt_cycle_id_required"
+        assert receipt.start_v1_cycle_stage(tmp_path, "cards") is None
+        assert receipt.finish_v1_cycle(tmp_path, "work_remaining") == {"status": "not_recorded"}
+    assert not (tmp_path / "work").exists()
+
+
+def test_manual_scope_does_not_change_cron_receipt_identity(tmp_path, monkeypatch):
+    session = "local-" + "b" * 64
+    monkeypatch.setenv("HERMES_SESSION_ID", session)
+    monkeypatch.setenv("UNICORNIO_RUN_SOURCE", "cron")
+    monkeypatch.setenv("UNICORNIO_V1_MANUAL_CYCLE_ID", "3" * 32)
+    assert receipt._run_id() == session
+
+
+def test_actual_cron_root_from_state_db_remains_unchanged(tmp_path, monkeypatch):
+    import sqlite3
+
+    child = "local-" + "c" * 64
+    root = "local-" + "d" * 64
+    state = tmp_path / "state.db"
+    with sqlite3.connect(state) as db:
+        db.execute("CREATE TABLE sessions (id, source, parent_session_id)")
+        db.executemany("INSERT INTO sessions VALUES (?, ?, ?)", [
+            (root, "cron", None), (child, "subagent", root),
+        ])
+    monkeypatch.setenv("HERMES_SESSION_ID", child)
+    monkeypatch.setenv("HERMES_STATE_DB", str(state))
+    monkeypatch.delenv("UNICORNIO_RUN_SOURCE", raising=False)
+    monkeypatch.delenv("UNICORNIO_V1_MANUAL_CYCLE_ID", raising=False)
+    assert not receipt.manual_receipt_scope_missing("cards")
+    assert receipt._run_id() == root
+
+
+def test_closed_manual_scope_rejects_new_cli_work_including_supervised_apply(tmp_path, monkeypatch, capsys):
+    from unicornio_editor import cli
+
+    monkeypatch.setenv("HERMES_SESSION_ID", "local-" + "e" * 64)
+    monkeypatch.setenv("UNICORNIO_RUN_SOURCE", "manual")
+    monkeypatch.setenv("UNICORNIO_V1_MANUAL_CYCLE_ID", "4" * 32)
+    monkeypatch.setattr(receipt, "_checked_out_revision", lambda _: None)
+    invocation = receipt.start_v1_cycle_stage(tmp_path, "cards")
+    receipt.record_v1_cycle_stage(tmp_path, "cards", invocation, {"cards": []})
+    closed = Path(receipt.finish_v1_cycle(tmp_path, "work_remaining")["receipt"])
+    before = closed.read_bytes()
+    monkeypatch.setattr(cli, "load_config", lambda *a, **k: pytest.fail("must not start a new command"))
+    monkeypatch.setattr(cli.subprocess, "Popen", lambda *a, **k: pytest.fail("must not spawn writer"))
+    commands = (
+        ["cards", "--compact"],
+        ["apply-batch", "unused.json", "--deadline-seconds", "180"],
+    )
+    for command in commands:
+        assert cli.main([*command, "--root", str(tmp_path)]) == 2
+        assert json.loads(capsys.readouterr().out)["error_code"] == "manual_receipt_unavailable"
+    assert closed.read_bytes() == before

@@ -107,10 +107,44 @@ def _now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="milliseconds")
 
 
+_MANUAL_CYCLE_ENV = "UNICORNIO_V1_MANUAL_CYCLE_ID"
+_HERMES_LOCAL_SESSION = re.compile(r"local-[0-9a-f]{64}")
+_CYCLE_ID = re.compile(r"[0-9a-f]{32}")
+
+
+def _manual_scope_required(context: dict) -> bool:
+    # Hermes can reuse a local root across multiple independent peer dispatches.
+    # Cron roots remain pinned to their existing scheduler identity. Older CLI
+    # identifiers remain compatible; an explicitly supplied scope must be valid.
+    return (
+        context.get("run_source") not in {"cron", "test"}
+        and (bool(_HERMES_LOCAL_SESSION.fullmatch(str(context.get("root_session_id") or "")))
+             or bool(os.environ.get(_MANUAL_CYCLE_ENV)))
+    )
+
+
+def manual_receipt_scope_required(command: str) -> bool:
+    return (
+        (command in _STAGES or command == "editorial-cycle-finish")
+        and bool(os.environ.get("HERMES_SESSION_ID", "").strip())
+        and _manual_scope_required(run_context())
+    )
+
+
+def manual_receipt_scope_missing(command: str) -> bool:
+    return manual_receipt_scope_required(command) and not _CYCLE_ID.fullmatch(
+        os.environ.get(_MANUAL_CYCLE_ENV, "")
+    )
+
+
 def _run_id() -> str:
     if os.environ.get("HERMES_SESSION_ID", "").strip():
-        value = run_context().get("root_session_id")
+        context = run_context()
+        value = context.get("root_session_id")
         if isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", value):
+            if _manual_scope_required(context):
+                scope = os.environ.get(_MANUAL_CYCLE_ENV, "")
+                return f"{value}.manual.{scope}" if _CYCLE_ID.fullmatch(scope) else ""
             return value
     return ""
 
@@ -472,6 +506,10 @@ def start_v1_cycle_stage(
     )
 
     def start(receipt):
+        # A new invocation must never reopen a terminal receipt. Preserve
+        # historical classifications, even when the same root is reused.
+        if receipt.get("status") == "closed" or receipt.get("terminal") is not None:
+            return False
         receipt.update(status="open", terminal_reason="unconfirmed")
         receipt.pop("terminal", None)
         if len(receipt["stages"]) >= _MAX_STAGES:
@@ -690,7 +728,7 @@ def finish_v1_cycle(root: Path, reason: str) -> dict:
         return {"status": "not_recorded"}
 
     def finish(receipt):
-        if not receipt["stages"]:
+        if receipt.get("status") == "closed" or receipt.get("terminal") is not None or not receipt["stages"]:
             return False
         _summary(receipt)
         observation = _observe_terminal(receipt, reason)

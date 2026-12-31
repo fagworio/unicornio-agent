@@ -115,6 +115,24 @@ Não use a consulta para liberar locks de posts ou transações interrompidas,
 nem trate ausência de FD como prova de reconciliação.
 <!-- v1-receipt-mutex-admission:end -->
 
+<!-- v1-receipt-time-admission:start -->
+**Recibo com horário aparentemente futuro:** após `self_only`, não compare
+horários UTC e BRT como strings. Para o único recibo identificado, use o nome
+base real (sem caminho) e execute UMA leitura:
+
+```bash
+.venv/bin/python hermes/editorial-cron-admission.py --inspect-receipt-time RECIBO.json
+```
+
+`receipt_time_observed` com `time_relation=not_future` elimina somente a
+alegação de horário futuro. Recibo aberto, estágio inconcluso ou efeito
+incerto continuam exigindo identificação do escritor e reconciliação.
+Não feche recibo antigo, não o edite, não altere timestamps, não repita
+o apply nem ignore bloqueios. Se `blocked` ou `unknown`, preserve os dados
+e registre `NO_TRIGGER` com o código do helper. Antes de cards e de toda
+escrita, revalide todos os guardas; essa leitura não é autorização de escrita.
+<!-- v1-receipt-time-admission:end -->
+
 O cron editorial restaura o fluxo V1 por comandos explícitos e idempotentes:
 
 ```bash
@@ -254,6 +272,23 @@ não modifique a cota e não conte a projeção como READY.
 <!-- v1-partial-count-drift:end -->
 
 <!-- v1-cycle-receipt:start -->
+<!-- v1-manual-receipt-scope:start -->
+Em execução **manual** do Hermes, a sessão raiz pode ser reutilizada
+em despachos independentes. Antes do primeiro comando, gere um UUID de
+32 caracteres hexadecimais com `python -c 'import uuid; print(uuid.uuid4().hex)'`.
+Passe o mesmo valor em `UNICORNIO_V1_MANUAL_CYCLE_ID` no ambiente de
+**cada** comando do mesmo despacho (inclusive `editorial-cycle-finish`);
+não reutilize o valor em outro despacho. Não altere `HERMES_SESSION_ID`,
+orçamento de sessão, locks, markers ou o cron. No cron natural, não defina
+essa variável. `manual_receipt_cycle_id_required` indica contexto manual
+sem identidade válida: estabeleça o escopo antes de iniciar, ou preserve
+o mesmo identificador para continuar uma execução já identificada.
+Um recibo fechado nunca é reaberto. Se `manual_receipt_unavailable`,
+não processe sem recibo; verifique se esse escopo encerrou ou se há
+falha de persistência, sem repetir efeitos incertos. Recibos legados
+e seus efeitos incertos permanecem preservados para reconciliação.
+<!-- v1-manual-receipt-scope:end -->
+
 Ao encerrar a **sessão inteira** (não após cada microlote), registre o motivo com
 `unicornio-editor editorial-cycle-finish --reason MOTIVO --root .`. Use
 `complete`, `budget_exhausted`, `deadline_reached`, `provider_backoff`,

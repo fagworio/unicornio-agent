@@ -2,6 +2,7 @@
 """Check scheduler overlap without mistaking this invocation for another writer."""
 import argparse
 from contextlib import closing
+from datetime import datetime, timezone
 import fcntl
 import json
 import os
@@ -188,12 +189,81 @@ def probe_receipt_mutex(root: Path) -> dict:
         os.close(work_fd)
 
 
+def inspect_receipt_time(root: Path, name: str, *, now=lambda: datetime.now(timezone.utc)) -> dict:
+    """Normalize the observed receipt's dates without inferring writer ownership."""
+    unknown = {"status": "unknown", "reason": "receipt_time_evidence_unavailable"}
+    if not re.fullmatch(r"editorial-cycle-[0-9a-f]{32}\.json", name):
+        return unknown
+    try:
+        work = os.open(root / "work", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=work)
+            with os.fdopen(fd, "rb") as stream:
+                before = os.fstat(stream.fileno())
+                if not stat.S_ISREG(before.st_mode) or before.st_size > 4 * 1024 * 1024:
+                    return unknown
+                raw = stream.read(4 * 1024 * 1024 + 1)
+                after = os.stat(name, dir_fd=work, follow_symlinks=False)
+                def identity(item):
+                    return item.st_dev, item.st_ino, item.st_size, item.st_mtime_ns
+
+                if len(raw) != before.st_size or identity(before) != identity(after):
+                    return unknown
+            receipt = json.loads(raw)
+        finally:
+            os.close(work)
+        if (not isinstance(receipt, dict) or receipt.get("schema_version") != 1
+                or receipt.get("status") not in {"open", "closed"}):
+            return unknown
+        stages = receipt.get("stages")
+        if not isinstance(stages, list) or len(stages) > 96:
+            return unknown
+        values = [receipt.get("started_at"), receipt.get("updated_at")]
+        for stage in stages:
+            if not isinstance(stage, dict):
+                return unknown
+            values.append(stage.get("started_at"))
+            if "ended_at" in stage:
+                values.append(stage["ended_at"])
+        terminal = receipt.get("terminal")
+        if terminal is not None:
+            if not isinstance(terminal, dict):
+                return unknown
+            values.append(terminal.get("at"))
+        parsed = []
+        for value in values:
+            if not isinstance(value, str) or not 10 <= len(value) <= 40:
+                return unknown
+            date = datetime.fromisoformat(value)
+            if date.tzinfo is None:
+                return unknown
+            parsed.append(date.astimezone(timezone.utc))
+        observed = now()
+        if observed.tzinfo is None or parsed[1] < parsed[0]:
+            return unknown
+        observed = observed.astimezone(timezone.utc)
+        latest = max(parsed)
+        info = {
+            "receipt_status": receipt["status"],
+            "observed_utc": observed.isoformat(), "latest_timestamp_utc": latest.isoformat(),
+            "time_relation": "future" if latest > observed else "not_future",
+        }
+        if latest > observed:
+            return {"status": "blocked", "reason": "receipt_timestamp_future", **info}
+        # A timestamp in the past is NOT proof a prior writer is absent,
+        # terminal, reconciled or safe to replay.
+        return {"status": "receipt_time_observed", **info}
+    except (OSError, ValueError, TypeError, OverflowError):
+        return unknown
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--job-id", help="assert the installed Editorial job ID")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--wait-publisher-execution", help="bounded read-only recheck of the observed Publisher execution")
     mode.add_argument("--probe-receipt-mutex", action="store_true", help="inspect the existing receipt mutex without writing")
+    mode.add_argument("--inspect-receipt-time", metavar="BASENAME", help="normalize one existing receipt timestamp without writing")
     args = parser.parse_args()
     home = Path(os.environ.get("HERMES_HOME") or Path.home() / ".hermes")
     root = Path(__file__).resolve().parents[1]
@@ -211,9 +281,13 @@ def main() -> int:
         result = check(home, job_id, os.environ.get("HERMES_SESSION_ID", ""))
         if args.probe_receipt_mutex and result["status"] == "self_only":
             result = probe_receipt_mutex(root)
+        elif args.inspect_receipt_time is not None and result["status"] == "self_only":
+            result = inspect_receipt_time(root, args.inspect_receipt_time)
     print(json.dumps(result))
     if args.probe_receipt_mutex:
         expected = {"receipt_mutex_available", "receipt_mutex_absent"}
+    elif args.inspect_receipt_time is not None:
+        expected = {"receipt_time_observed"}
     elif args.wait_publisher_execution is not None:
         expected = {"publisher_completed"}
     else:
